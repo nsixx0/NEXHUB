@@ -1,0 +1,29 @@
+NEXLOG HUB  (Compras Mercado Livre + Estoque)
+Só precisa do Python 3.9+. Nada para instalar.
+
+ARQUIVOS (mantenha os 4 juntos na mesma pasta):
+  nexlog.py   servidor + login único + usuários/permissões  <- é este que você executa
+  compras.py  módulo Compras (veio do app.py)
+  wms.py      módulo Estoque
+  tema.py     visual (verde/cinza do Compras) e logo
+  (opcional) logo.png  -> se existir na pasta, substitui a logo embutida
+
+COMO USAR
+1) Para migrar o Compras atual: copie para esta pasta o  compras.db  e a pasta  notas  do app antigo.
+   Na primeira execução tudo é importado sozinho (compras, notas, setores, formas e usuários com as mesmas senhas).
+   O usuário que era "admin" no Compras vira Administrador geral do Hub.
+2) Execute:  python nexlog.py   (ou, em segundo plano, sem janela: dê duplo clique em NexLog-iniciar.vbs)
+   Sem compras.db, será criado o usuário "admin" com senha temporária mostrada na tela.
+3) Acesse o endereço mostrado (ex.: http://NOME-DO-PC). Antes de usar o Hub no lugar do app.py, encerre o app.py
+   (os dois usam a porta 80/8080). Para testar em paralelo: set NEXLOG_PORTA=8090
+4) Em "Usuários" (menu do Hub) defina quem acessa Compras e/ou Estoque.
+
+Criados na pasta: nexlog.db, anexos\ (compras\ e estoque\), backup\ (automático a cada alteração).
+Backup em outro disco/PC: defina NEXLOG_BACKUP (ex.: D:\Backup_NexLog).
+O compras.db e a pasta notas antigos ficam intactos (não são alterados).
+
+SEGUNDO PLANO (sem janela na barra de tarefas)
+  NexLog-iniciar.vbs               inicia oculto (usa pythonw). Mensagens e erros ficam em nexlog.log
+  NexLog-iniciar-com-windows.bat   executar uma vez: o Hub passa a abrir sozinho ao ligar o Windows
+  NexLog-parar.bat                 encerra o Hub (ele não tem janela para fechar)
+  A senha temporária do 1º acesso (se não houver compras.db) aparece em nexlog.log.
