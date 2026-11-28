@@ -112,11 +112,16 @@ O sistema impede abrir duas cópias ao mesmo tempo, para que não briguem pela p
 
 Controle dos lançamentos de compras feitas no Mercado Livre.
 
+**Navegação (vale para Compras e Estoque)**
+- O ícone de **três linhas** no canto esquerdo do cabeçalho abre o **menu lateral** (Hub, telas do aplicativo, exportação e, para administradores, o histórico de edições).
+- Os **filtros** ficam sempre no botão **Filtros**, no canto superior direito do cartão, com um contador de filtros ativos.
+
 **Tela principal**
-- Painel com **Total lançado** (já descontadas as devoluções), **Boletos em análise** e **Saldo Mercado Pago**.
-- Tabela com data, produto, quantidade, valor, forma de pagamento, setor, nota fiscal e devolução.
-- Busca por produto/observação/NF e filtros por **setor** e **forma de pagamento**.
-- **Exportar CSV** (separador `;`, abre direto no Excel).
+- Painel com **Total lançado** (já descontadas as devoluções), **Boletos em análise** e **Saldo Mercado Pago**. Total e boletos **acompanham a busca e os filtros** de quem está consultando (só na tela dessa pessoa).
+- Tabela ajustada à largura da tela (**sem rolagem lateral**), abrindo no início, com os lançamentos mais recentes no topo. Clique no título de uma coluna para **ordenar**.
+- Busca por produto/observação/NF e, em **Filtros**: **período** (De/Até, com atalhos *Este mês* e *Mês passado*), **setor** e **forma de pagamento**.
+- **Duplicar** uma compra abre o formulário já preenchido, com a data de hoje, para você revisar antes de salvar.
+- **Exportar CSV** (separador `;`, abre direto no Excel), no menu lateral.
 
 **Nova compra / Editar**
 - O formulário abre em um **popup** sobre a página. Fecha com *Cancelar*, com `Esc` ou automaticamente ao salvar.
@@ -143,12 +148,16 @@ Controle dos lançamentos de compras feitas no Mercado Livre.
 
 Controle de movimentações de itens (WMS simples).
 
-- **Itens** com código (gerado automaticamente se não informado), nome, unidade, estoque mínimo e localização.
+- **Itens** com código (gerado automaticamente se não informado), nome, unidade, estoque mínimo, localização e **categoria**.
+- **Categoria Consumível**: o cadastro pede o **prazo de validade em dias**. Nas entradas desse item, a data de validade é calculada sozinha (data da entrada + dias), podendo ser alterada. Itens de outras categorias não têm validade.
 - **Entradas**: quantidade, valor unitário, validade, fornecedor, nota fiscal e anexos. A primeira entrada de um item novo já cria o item.
 - **Saídas**: quantidade, setor, motivo. O sistema considera que a saída consome primeiro o lote que **vence antes** (FEFO).
 - **Saldo** calculado a partir das movimentações, com alerta de item **abaixo do mínimo**.
 - **Controle de validade** por lote com saldo restante.
-- **Painel (dashboard)** por período: itens, itens abaixo do mínimo, saídas por setor, itens mais retirados e entradas/saídas por mês.
+- **Painel (dashboard)** por período (em **Filtros**): itens, itens abaixo do mínimo, lotes vencidos/a vencer em 30 dias, saídas por setor, itens mais retirados e entradas/saídas por mês.
+- **Histórico** com filtros (item, tipo, setor, período); os totais no topo acompanham o filtro. Com um item filtrado, mostra entradas, saídas (consumo), média por mês no período e saldo atual.
+- **Popup de detalhes**: ao clicar em um lançamento (Histórico) ou em um item (Estoque/Painel), abre uma janela com os dados do lançamento, saldo, custo médio, consumo de 30/90 dias, consumo mensal, cobertura estimada, última compra, lotes/validades e últimas movimentações.
+- **Inventário** (qualquer usuário): você informa a quantidade contada de cada produto e o sistema lança a **diferença como ajuste** (marcado como *Inventário*, com o nome de quem contou). Ajustes de inventário **não entram no consumo** nem nas sugestões de reposição.
 - **Reposição**: lista do que precisa ser comprado para cobrir um número de meses de consumo, com **PDF** para imprimir.
 - **Exportação CSV** das movimentações e **modelos** de PDF/CSV configuráveis pelo administrador (incluindo logo).
 - Uma entrada não pode ser excluída se já houver saídas que dependem dela.
@@ -172,6 +181,19 @@ Tudo fica em um único arquivo SQLite (`nexlog.db`) mais a pasta `anexos/`.
 - Cópia dos **anexos**.
 
 **Restauração automática**: a cada inicialização, se o banco sumiu, está corrompido ou tem menos dados que o backup, o sistema restaura a partir do backup (guardando o banco anterior como `nexlog.db.antes-restauracao`).
+
+**Aviso de falha**: se o backup automático falhar (disco cheio, pasta inacessível etc.), o administrador geral vê uma **faixa vermelha** no topo do Hub e dos aplicativos.
+
+**Restaurar por módulo** (Hub → **Backup**): é possível restaurar **só Compras**, **só Estoque** ou **os dois juntos** a partir de uma cópia diária (o estado do sistema no fim daquele dia).
+- O **administrador de um aplicativo** restaura apenas o módulo dele; **os dois juntos** só o administrador geral.
+- A tela mostra quantos registros há hoje e quantos há na cópia, e avisa que o que foi lançado depois dela será desfeito.
+- Exige a **senha do administrador** e a digitação de `RESTAURAR`. Senha errada é registrada e conta para o bloqueio de tentativas.
+- Antes de restaurar, o sistema guarda uma **cópia para desfazer** (pasta `backup/desfazer/`, últimas 20); ela aparece na mesma lista e pode ser restaurada.
+- Tudo ou nada: se algo falhar no meio, nada é alterado. Usuários, senhas e permissões não mudam. Campos novos que a cópia antiga não tem ficam com o valor padrão.
+
+**Histórico de edições** (Hub → **Histórico**, ou menu lateral de cada aplicativo): quem lançou, editou (com o valor **antes → depois**), excluiu, anexou, restaurou ou fez inventário, com data e hora.
+- O **administrador geral** vê tudo (inclusive acessos e IPs).
+- O **administrador de um aplicativo** vê só o histórico daquele aplicativo, sem IPs.
 
 > **Recomendado:** aponte o backup para **outro disco ou outro PC** com `NEXLOG_BACKUP` (ex.: `D:\Backup_NexLog`). Backup no mesmo disco não protege contra falha do disco.
 
@@ -212,7 +234,7 @@ Se algo der errado, volte os arquivos antigos e reinicie.
 | **Entradas** | Corpo JSON limitado a 1 MB; números `NaN`/infinito/negativos recusados; tamanhos de texto limitados; consultas SQL sempre parametrizadas. |
 | **Erros** | A tela mostra mensagem genérica; o detalhe técnico fica só no `nexlog.log`. |
 | **Servidor** | Conexões lentas/paradas são derrubadas em 30 s; só uma instância por vez. |
-| **Auditoria** | Tabela `auditoria` no banco: logins (ok, falha, bloqueio), logout, trocas de senha e alterações de usuários, com data, usuário e IP. |
+| **Auditoria** | Tabela `auditoria` no banco: logins (ok, falha, bloqueio), logout, trocas de senha, alterações de usuários, restaurações de backup e todas as alterações de Compras e Estoque (com antes → depois). Veja em *Histórico de edições*. |
 
 ### Ative o HTTPS (criptografia do tráfego) — importante
 
@@ -244,6 +266,7 @@ Como conseguir o certificado:
 - **`nexlog.py`** — servidor HTTP (`ThreadingHTTPServer`), login e sessões, gestão de usuários/permissões, backup/restauração e a página do Hub. Roteia `/compras/...` e `/estoque/...` para os módulos.
 - **`compras.py`** e **`wms.py`** — cada módulo expõe `init(c)` (cria suas tabelas) e `handle(...)` (atende suas rotas de API) e traz a própria página HTML/JS embutida. Compras usa o prefixo de tabelas `cmp_*` e Estoque usa `wms_*`.
 - **`tema.py`** — CSS e logo compartilhados.
+- **Avisos no Hub**: cada módulo pode expor `avisos(c)`; o Hub mostra só o que exige ação (ex.: itens abaixo do mínimo, lotes vencendo) e só para quem tem acesso ao aplicativo. Compras não gera avisos.
 - **`seguranca.py`** — validação de senha, de números/datas e de uploads, cabeçalhos de download e verificação de origem (CSRF).
 
 **Para adicionar um novo aplicativo ao Hub**: crie um módulo com `init()` e `handle()` e registre-o no dicionário `APPS` em `nexlog.py`. Ele passa a aparecer no Hub e na tela de permissões.

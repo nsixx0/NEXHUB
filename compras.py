@@ -2,7 +2,8 @@
 """NexLog Compras (Mercado Livre) - módulo do NexLog Hub. Não roda sozinho: execute  python nexlog.py"""
 import csv, io, os, shutil, secrets, sqlite3
 from urllib.parse import unquote, quote, urlparse, parse_qs
-from tema import CSS
+from tema import CSS, JS_COMUM
+import seguranca
 
 BASE = ""    # pasta do hub (definida pelo hub)
 ANEXOS = ""  # pasta das notas fiscais (definida pelo hub)
@@ -66,21 +67,46 @@ def saldo(c):
     return round(cred - deb, 2)
 
 
-def salvar(c, d, i, u):
-    f = d.get("forma", "")
+CAMPOS = (("data", "Data"), ("produto", "Produto"), ("qtd", "Qtd"), ("valor", "Valor"), ("forma", "Forma"), ("status", "Situação"),
+          ("setor", "Setor"), ("devolucao", "Devolução"), ("obs", "Obs."), ("nf", "NF"))
+
+
+def _f(x):
+    return ("%g" % x) if isinstance(x, float) else str(x if x is not None else "")
+
+
+def salvar(c, d, i, u, h=None):
+    """Valida TUDO que vem do navegador (formas, setores e situação só aceitam valores cadastrados)."""
+    f = seguranca.texto(d, "forma", 80, True, "a forma de pagamento")
     tp = c.execute("SELECT tipo FROM cmp_formas WHERE nome=?", (f,)).fetchone()
-    bol = bool(tp and tp[0] == "boleto")
-    v = (d.get("data", ""), d.get("produto", "").strip(), float(d.get("qtd") or 0), float(d.get("valor") or 0), f,
-         d.get("status", "") if bol else "", d.get("setor", "").strip(), float(d.get("devolucao") or 0) if bol else 0,
-         d.get("obs", ""), d.get("nf", "").strip())
-    if not v[1] or not v[0]: raise ValueError("Data e produto são obrigatórios")
+    if not tp: raise ValueError("Forma de pagamento inválida")
+    bol = tp[0] == "boleto"
+    status = seguranca.texto(d, "status", 20) if bol else ""
+    if bol and status not in ("Em análise", "Concluído"): raise ValueError("Situação do boleto inválida")
+    setor = seguranca.texto(d, "setor", 80)
+    if setor and not c.execute("SELECT 1 FROM cmp_setores WHERE nome=?", (setor,)).fetchone(): raise ValueError("Setor inválido")
+    v = (seguranca.data_iso(d.get("data")), seguranca.texto(d, "produto", 200, True, "o produto"), seguranca.numero(d, "qtd", "Quantidade", 0, 1e7),
+         seguranca.numero(d, "valor", "Valor"), f, status, setor, seguranca.numero(d, "devolucao", "Devolução") if bol else 0,
+         seguranca.texto(d, "obs", 1000), seguranca.texto(d, "nf", 60))
     if v[7] > v[3] + 0.001: raise ValueError("A devolução não pode ser maior que o valor da compra")
     if i is None:
         i = c.execute("INSERT INTO cmp_compras(data,produto,qtd,valor,forma,status,setor,devolucao,obs,nf,criado_por,criado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))",
                       v + (u["nome"],)).lastrowid
+        c.commit()
+        if h: h.log(u, "compras", f"lançou a compra #{i}: {v[1]}", f"{v[0]} · {_f(v[3])} · {v[4]}" + (f" · setor {v[6]}" if v[6] else ""))
     else:
+        old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
+        if not old: raise ValueError("Compra não encontrada")
+        dif = [f"{nome}: {_f(old[k])} → {_f(v[n])}" for n, (k, nome) in enumerate(CAMPOS) if _f(old[k]) != _f(v[n])]
         c.execute("UPDATE cmp_compras SET data=?,produto=?,qtd=?,valor=?,forma=?,status=?,setor=?,devolucao=?,obs=?,nf=? WHERE id=?", v + (i,))
-    c.commit(); return i
+        c.commit()
+        if h and dif: h.log(u, "compras", f"editou a compra #{i}: {old['produto']}", "; ".join(dif))
+    return i
+
+
+def avisos(c):
+    """Avisos mostrados no Hub (Compras não tem alertas: evita poluir a tela)."""
+    return []
 
 
 def handle(h, c, m, sub, u, papel):
@@ -93,12 +119,14 @@ def handle(h, c, m, sub, u, papel):
         return h.send({"compras": rows, "saldo": saldo(c), "notas": nt,
                        "setores": [r[0] for r in c.execute("SELECT nome FROM cmp_setores ORDER BY nome")],
                        "formas": [dict(r) for r in c.execute("SELECT nome,tipo FROM cmp_formas ORDER BY id")]})
-    if sub == "/api/compras" and m == "POST": return h.send({"ok": 1, "id": salvar(c, h.body(), None, u)})
+    if sub == "/api/compras" and m == "POST": return h.send({"ok": 1, "id": salvar(c, h.body(), None, u, h)})
     if sub.startswith("/api/compras/"):
         i = int(sub.split("/")[-1])
-        if m == "PUT": salvar(c, h.body(), i, u); return h.send({"ok": 1})
+        if m == "PUT": salvar(c, h.body(), i, u, h); return h.send({"ok": 1})
         if m == "DELETE":
             if not adm: return h.send({"erro": "Somente o administrador exclui"}, 403)
+            old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
+            if old: h.log(u, "compras", f"excluiu a compra #{i}: {old['produto']}", f"{old['data']} · {_f(old['valor'])} · {old['forma']} · setor {old['setor']} · lançada por {old['criado_por']}")
             for n in c.execute("SELECT arquivo FROM cmp_notas WHERE compra_id=?", (i,)).fetchall():
                 try: os.remove(os.path.join(ANEXOS, n[0]))
                 except OSError: pass
@@ -106,14 +134,15 @@ def handle(h, c, m, sub, u, papel):
     if sub.startswith("/api/notas/") and m == "POST":
         cid = int(sub.split("/")[-1])
         if not c.execute("SELECT 1 FROM cmp_compras WHERE id=?", (cid,)).fetchone(): return h.send({"erro": "Compra não encontrada"}, 404)
-        nome = os.path.basename(unquote(parse_qs(urlparse(h.path).query).get("nome", ["nota"])[0]))
-        if os.path.splitext(nome)[1].lower() not in EXT_OK: return h.send({"erro": "Formato não permitido (use PDF, XML, PNG ou JPG)"}, 400)
-        n = int(h.headers.get("Content-Length") or 0)
-        if n > 20 * 1024 * 1024: return h.send({"erro": "Arquivo maior que 20 MB"}, 400)
+        nome = os.path.basename(unquote(parse_qs(urlparse(h.path).query).get("nome", ["nota"])[0]))[-150:]
+        ext = os.path.splitext(nome)[1].lower()
+        if ext not in EXT_OK: return h.send({"erro": "Formato não permitido (use PDF, XML, PNG ou JPG)"}, 400)
+        dados = seguranca.ler_upload(h)
+        if not seguranca.anexo_ok(ext, dados): return h.send({"erro": "O conteúdo do arquivo não corresponde ao formato informado"}, 400)
         arq = f"{cid}_{secrets.token_hex(4)}_" + "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in nome)
-        with open(os.path.join(ANEXOS, arq), "wb") as fh: fh.write(h.rfile.read(n))
+        with open(os.path.join(ANEXOS, arq), "wb") as fh: fh.write(dados)
         c.execute("INSERT INTO cmp_notas(compra_id,nome,arquivo,enviado_por,enviado_em) VALUES(?,?,?,?,datetime('now','localtime'))", (cid, nome, arq, u["nome"]))
-        c.commit(); return h.send({"ok": 1})
+        c.commit(); h.log(u, "compras", f"anexou a nota «{nome}» à compra #{cid}"); return h.send({"ok": 1})
     if sub.startswith("/api/nota/"):
         r = c.execute("SELECT * FROM cmp_notas WHERE id=?", (int(sub.split("/")[-1]),)).fetchone()
         if not r: return h.send({"erro": "Arquivo não encontrado"}, 404)
@@ -121,10 +150,11 @@ def handle(h, c, m, sub, u, papel):
             if not adm: return h.send({"erro": "Somente o administrador remove arquivos"}, 403)
             try: os.remove(os.path.join(ANEXOS, r["arquivo"]))
             except OSError: pass
-            c.execute("DELETE FROM cmp_notas WHERE id=?", (r["id"],)); c.commit(); return h.send({"ok": 1})
-        ct = {".pdf": "application/pdf", ".xml": "text/xml", ".png": "image/png"}.get(os.path.splitext(r["arquivo"])[1].lower(), "image/jpeg")
-        with open(os.path.join(ANEXOS, r["arquivo"]), "rb") as fh:
-            return h.send(fh.read(), ctype=ct, extra={"Content-Disposition": "inline; filename*=UTF-8''" + quote(r["nome"])})
+            c.execute("DELETE FROM cmp_notas WHERE id=?", (r["id"],)); c.commit()
+            h.log(u, "compras", f"removeu a nota «{r['nome']}» da compra #{r['compra_id']}"); return h.send({"ok": 1})
+        ct, cab = seguranca.cabecalhos_download(os.path.splitext(r["arquivo"])[1], r["nome"], quote)
+        with open(os.path.join(ANEXOS, os.path.basename(r["arquivo"])), "rb") as fh:
+            return h.send(fh.read(), ctype=ct, extra=cab)
     if sub in ("/api/setores", "/api/formas") or sub.startswith(("/api/setores/", "/api/formas/")):
         if not adm: return h.send({"erro": "Somente administrador"}, 403)
         tb = "cmp_setores" if "setores" in sub else "cmp_formas"
@@ -136,18 +166,20 @@ def handle(h, c, m, sub, u, papel):
                 if tb == "cmp_setores": c.execute("INSERT INTO cmp_setores(nome) VALUES(?)", (nome,))
                 else: c.execute("INSERT INTO cmp_formas(nome,tipo) VALUES(?,?)", (nome, tipo))
             except sqlite3.IntegrityError: return h.send({"erro": "Já existe um cadastro com esse nome"}, 400)
-            c.commit(); return h.send({"ok": 1})
+            c.commit(); h.log(u, "compras", f"cadastrou {'o setor' if tb == 'cmp_setores' else 'a forma de pagamento'} «{nome}»"); return h.send({"ok": 1})
         if m == "DELETE":
             nome = unquote(sub.split("/")[-1]); col = "setor" if tb == "cmp_setores" else "forma"
             if c.execute(f"SELECT 1 FROM cmp_compras WHERE {col}=?", (nome,)).fetchone(): return h.send({"erro": "Está em uso por compras já lançadas; não é possível excluir"}, 400)
-            c.execute(f"DELETE FROM {tb} WHERE nome=?", (nome,)); c.commit(); return h.send({"ok": 1})
+            c.execute(f"DELETE FROM {tb} WHERE nome=?", (nome,)); c.commit()
+            h.log(u, "compras", f"excluiu {'o setor' if tb == 'cmp_setores' else 'a forma de pagamento'} «{nome}»"); return h.send({"ok": 1})
     if sub.startswith("/api/devolver/") and m == "POST":
         cid = int(sub.split("/")[-1])
         r = c.execute("SELECT c.valor, f.tipo FROM cmp_compras c LEFT JOIN cmp_formas f ON f.nome=c.forma WHERE c.id=?", (cid,)).fetchone()
         if not r: return h.send({"erro": "Compra não encontrada"}, 404)
         if r["tipo"] != "boleto": return h.send({"erro": "A devolução rápida vale para compras pagas com boleto"}, 400)
-        c.execute("UPDATE cmp_compras SET devolucao=? WHERE id=?", (0 if h.body().get("desfazer") else r["valor"], cid))
-        c.commit(); return h.send({"ok": 1})
+        desf = bool(h.body().get("desfazer"))
+        c.execute("UPDATE cmp_compras SET devolucao=? WHERE id=?", (0 if desf else r["valor"], cid))
+        c.commit(); h.log(u, "compras", f"{'desfez a devolução' if desf else 'devolveu o valor total'} da compra #{cid}", _f(r["valor"])); return h.send({"ok": 1})
     if sub == "/api/export.csv":
         o = io.StringIO(); w = csv.writer(o, delimiter=";")
         w.writerow(["Data", "Produto", "Qtd", "Valor", "Forma", "Status boleto", "Setor", "NF", "Devolução", "Obs", "Lançado por"])
@@ -159,33 +191,55 @@ def handle(h, c, m, sub, u, papel):
 
 
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>NexLog Compras</title><style>' + CSS + '#fm:not(:empty){position:fixed;inset:0;background:#0008;z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 3vw}#fm .card{width:min(900px,100%);margin:0}</style></head><body><div id="app"></div><script>' + r"""const N=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(),E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),$=s=>document.querySelector(s),R=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
-let FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null;
+        '<title>NexLog Compras</title><style>' + CSS +
+        '#fm:not(:empty){position:fixed;inset:0;background:#0008;z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 3vw}#fm .card{width:min(900px,100%);margin:0}'
+        'main{padding:20px 2vw}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
+        'table.fx th{position:sticky;top:0;z-index:2}.ac{display:flex;flex-wrap:wrap;gap:4px}.ac .btn{padding:4px 9px;font-size:12px;text-align:center;flex:1 1 auto}.hero{padding:26px 40px}'
+        '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),$=s=>document.querySelector(s),R=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+let FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
 async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){location='/';throw new Error('Sessão expirada')}
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
-async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ME.role=(ME.apps.find(a=>a.id=='compras')||{}).papel||'user';shell()}
-function shell(){$('#app').innerHTML=`<div class="top">NexLog — Controle de compras (Mercado Livre)</div><div class="nav"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><a class="btn" href="/">Hub</a><button class="btn" id="n-compras" onclick="go('compras')">Compras</button>${ME.role=='admin'?'<button class="btn" id="n-cfg" onclick="go(\'cfg\')">Cadastros</button>':''}<a class="btn" href="/compras/api/export.csv">Exportar CSV</a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="logout()">Sair</button></div><main id="m"></main>`;go(VIEW)}
+async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ME.role=(ME.apps.find(a=>a.id=='compras')||{}).papel||'user';shell();avisoBackup()}
+function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top">NexLog — Controle de compras (Mercado Livre)</div>
+<div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="logout()">Sair</button></div>
+<div class="ov" id="ov" onclick="menuFechar()"></div>
+<div class="dr" id="dr"><div class="dh"><img src="/logo.png" alt="" onerror="this.style.display='none'"><button class="btn s o" onclick="menuFechar()">✕</button></div>
+<a class="btn" href="/">Hub</a><button class="btn" id="n-compras" onclick="go('compras')">Compras</button>${adm?'<button class="btn" id="n-cfg" onclick="go(\'cfg\')">Cadastros</button>':''}<hr><a class="btn" href="/compras/api/export.csv">Exportar CSV</a>${adm?'<a class="btn" href="/#historico-compras">Histórico de edições</a>':''}</div><main id="m"></main>`;go(VIEW)}
 async function logout(){await fetch('/api/logout',{method:'POST'});location='/'}
-function go(v){VIEW=v;document.querySelectorAll('.nav button.btn').forEach(a=>a.classList.toggle('on',a.id=='n-'+v));v=='compras'?load():cfg()}
+function go(v){VIEW=v;menuFechar();document.querySelectorAll('.dr button.btn').forEach(a=>a.classList.toggle('on',a.id=='n-'+v));v=='compras'?load():cfg()}
 async function load(){const j=await api('compras');DATA=j.compras;SALDO=j.saldo;NOTAS=j.notas;SETORES=j.setores;FORMAS=j.formas;drawCompras()}
-function drawCompras(){const tot=DATA.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=DATA.filter(r=>r.status=='Em análise').reduce((s,r)=>s+r.valor,0);
+function drawCompras(){
 $('#m').innerHTML=`<div class="hero"><div><h1>Compras</h1><p>Lançamentos do Mercado Livre</p></div>
-<div class="k">Total lançado<br><b>${R(tot)}</b></div><div class="k">Boletos em análise<br><b>${R(pend)}</b></div><div class="k">Saldo Mercado Pago<br><b style="color:${SALDO<0?'#c0392b':'var(--gd)'}">${R(SALDO)}</b></div></div>
-<div class="card"><div class="bar"><input id="q" placeholder="Buscar produto..." oninput="tabela()"><select id="fs" onchange="tabela()"><option value="">Todos os setores</option>${[...new Set(DATA.map(r=>r.setor).filter(Boolean))].map(s=>`<option>${s}</option>`).join('')}</select>
-<select id="ff" onchange="tabela()"><option value="">Todas as formas</option>${FORMAS.map(f=>`<option>${E(f.nome)}</option>`).join('')}</select><button class="btn" onclick="abrirForm()">+ Nova compra</button></div><div class="tw" id="tb"></div></div><div id="fm"></div>`;tabela()}
-function tabela(){const q=N($('#q').value.trim()),s=$('#fs').value,f=$('#ff').value;
-const rows=DATA.filter(r=>N(r.produto+' '+r.obs+' '+r.nf).includes(q)&&(!s||r.setor==s)&&(!f||r.forma==f));
-$('#tb').innerHTML='<table><tr><th>Data</th><th>Produto</th><th>Qtd</th><th>Valor</th><th>Pagamento</th><th>Setor</th><th>Nota fiscal</th><th>Devolução</th><th></th></tr>'+rows.map(r=>`<tr><td>${r.data.split('-').reverse().join('/')}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
-<td>${r.forma}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${r.status}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
-<td style="white-space:nowrap">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button> ${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>')}
-function abrirForm(id){const r=DATA.find(x=>x.id==id)||{data:new Date().toISOString().slice(0,10),forma:'Boleto',status:'Em análise',qtd:1};EDIT=id||null;
-$('#fm').innerHTML=`<div class="card"><h3>${id?'Editar':'Nova'} compra</h3><div class="gr"><div><label>Data</label><input type="date" id="f-data" value="${r.data}"></div><div style="grid-column:span 2"><label>Produto</label><input id="f-produto" value="${E(r.produto)}"></div>
-<div><label>Quantidade</label><input type="number" step="any" id="f-qtd" value="${r.qtd}"></div><div><label>Valor (R$)</label><input type="number" step="0.01" id="f-valor" value="${r.valor||''}"></div>
+<div class="k">Total lançado<br><b id="k-tot"></b><br><small id="k-sub" class="muted"></small></div><div class="k">Boletos em análise<br><b id="k-pend"></b></div><div class="k">Saldo Mercado Pago<br><b style="color:${SALDO<0?'#c0392b':'var(--gd)'}">${R(SALDO)}</b></div></div>
+<div class="card"><div class="fhead"><input class="busca" id="q" placeholder="Buscar produto, observação ou NF..." value="${E(F.q)}" oninput="F.q=this.value;tabela()"><button class="btn" onclick="abrirForm()">+ Nova compra</button>
+<div class="fwrap"><button class="btn o" onclick="filtrosAbrir(this)">Filtros<span class="badge" id="fcnt"></span></button><div class="fpanel hide">
+<div class="gr"><div><label>De</label><input type="date" id="fde" value="${F.de}" onchange="F.de=this.value;tabela()"></div><div><label>Até</label><input type="date" id="fate" value="${F.ate}" onchange="F.ate=this.value;tabela()"></div>
+<div><label>Setor</label><select id="fs" onchange="F.setor=this.value;tabela()"><option value="">Todos os setores</option>${[...new Set([...SETORES,...DATA.map(r=>r.setor)].filter(Boolean))].map(s=>`<option ${s==F.setor?'selected':''}>${E(s)}</option>`).join('')}</select></div>
+<div><label>Forma de pagamento</label><select id="ff" onchange="F.forma=this.value;tabela()"><option value="">Todas as formas</option>${FORMAS.map(f=>`<option ${f.nome==F.forma?'selected':''}>${E(f.nome)}</option>`).join('')}</select></div></div>
+<div class="rap"><button class="btn s o" onclick="periodo(0)">Este mês</button><button class="btn s o" onclick="periodo(-1)">Mês passado</button></div>
+<div class="acoes"><button class="btn s o" onclick="limpaF()">Limpar filtros</button><button class="btn s" onclick="filtrosFechar()">Fechar</button></div></div></div></div><div class="tw" id="tb"></div></div><div id="fm"></div>`;tabela()}
+function periodo(off){const [a,b]=periodoMes(off);F.de=a;F.ate=b;$('#fde').value=a;$('#fate').value=b;tabela()}
+function limpaF(){F={q:'',de:'',ate:'',setor:'',forma:''};drawCompras()}
+function ordenar(k){ORD=ORD.k==k?{k,d:-ORD.d}:{k,d:1};tabela()}
+const seta=k=>ORD.k==k?(ORD.d>0?' ▲':' ▼'):'';
+function tabela(){const q=N(F.q.trim());
+let rows=DATA.filter(r=>N(r.produto+' '+r.obs+' '+r.nf).includes(q)&&(!F.setor||r.setor==F.setor)&&(!F.forma||r.forma==F.forma)&&(!F.de||r.data>=F.de)&&(!F.ate||r.data<=F.ate));
+const k=ORD.k,num=k=='qtd'||k=='valor';rows.sort((a,b)=>{const x=num?a[k]:N(a[k]),y=num?b[k]:N(b[k]);return (x<y?-1:x>y?1:b.id-a.id)*ORD.d});
+const tot=rows.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=rows.filter(r=>r.status=='Em análise').reduce((s,r)=>s+r.valor,0),nf=['de','ate','setor','forma'].filter(x=>F[x]).length;
+$('#k-tot').textContent=R(tot);$('#k-pend').textContent=R(pend);$('#k-sub').textContent=(nf||F.q)?'(somente o que está filtrado)':'';$('#fcnt').textContent=nf||'';
+const th=(k,t,w)=>`<th class="ord" style="width:${w}%" onclick="ordenar('${k}')">${t}${seta(k)}</th>`;
+$('#tb').innerHTML='<table class="fx">'+'<tr>'+th('data','Data',7)+th('produto','Produto',18)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',11)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:21%"></th></tr>'+rows.map(r=>`<tr><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
+<td>${E(r.forma)}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${E(r.status)}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
+<td><div class="ac">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>')}
+function abrirForm(id,dup){let r=DATA.find(x=>x.id==id);const hoje=isoData(new Date());
+ if(r&&dup){r={...r,data:hoje,status:'Em análise',devolucao:0,nf:''};EDIT=null}else if(r){EDIT=id}else{r={data:hoje,forma:'Boleto',status:'Em análise',qtd:1};EDIT=null}
+$('#fm').innerHTML=`<div class="card"><h3>${EDIT?'Editar':dup?'Duplicar':'Nova'} compra</h3><div class="gr"><div><label>Data</label><input type="date" id="f-data" value="${E(r.data)}"></div><div style="grid-column:span 2"><label>Produto</label><input id="f-produto" value="${E(r.produto)}"></div>
+<div><label>Quantidade</label><input type="number" step="any" id="f-qtd" value="${E(r.qtd)}"></div><div><label>Valor (R$)</label><input type="number" step="0.01" id="f-valor" value="${E(r.valor||'')}"></div>
 <div><label>Forma de pagamento</label><select id="f-forma" onchange="bol()">${FORMAS.map(f=>`<option ${f.nome==r.forma?'selected':''}>${E(f.nome)}</option>`).join('')}</select></div>
 <div class="b"><label>Situação do boleto</label><select id="f-status"><option ${r.status=='Em análise'?'selected':''}>Em análise</option><option ${r.status=='Concluído'?'selected':''}>Concluído</option></select></div>
-<div class="b"><label>Devolução → saldo MP (R$)</label><div style="display:flex;gap:6px"><input type="number" step="0.01" id="f-devolucao" value="${r.devolucao||''}"><button class="btn s o" title="Devolver o valor total da compra" onclick="$('#f-devolucao').value=$('#f-valor').value">Total</button></div></div>
-<div><label>Setor responsável</label><select id="f-setor"><option value="">Selecione...</option>${SETORES.map(x=>`<option ${x==r.setor?'selected':''}>${E(x)}</option>`).join('')}</select></div><div><label>Nº da nota fiscal</label><input id="f-nf" value="${E(r.nf)}"></div><div style="grid-column:span 2"><label>Observação</label><input id="f-obs" value="${E(r.obs)}"></div></div><div style="margin:14px 0"><label>Notas fiscais (PDF, XML, PNG, JPG - até 20 MB cada)</label><div id="fl">${(NOTAS[r.id]||[]).map(n=>`<div><a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>${ME.role=='admin'?` <button class="btn s o" onclick="delNota(${n.id})">remover</button>`:''}</div>`).join('')}</div><input type="file" id="f-files" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div><div class="err" id="fe"></div>
+<div class="b"><label>Devolução → saldo MP (R$)</label><div style="display:flex;gap:6px"><input type="number" step="0.01" id="f-devolucao" value="${E(r.devolucao||'')}"><button class="btn s o" title="Devolver o valor total da compra" onclick="$('#f-devolucao').value=$('#f-valor').value">Total</button></div></div>
+<div><label>Setor responsável</label><select id="f-setor"><option value="">Selecione...</option>${SETORES.map(x=>`<option ${x==r.setor?'selected':''}>${E(x)}</option>`).join('')}</select></div><div><label>Nº da nota fiscal</label><input id="f-nf" value="${E(r.nf)}"></div><div style="grid-column:span 2"><label>Observação</label><input id="f-obs" value="${E(r.obs)}"></div></div><div style="margin:14px 0"><label>Notas fiscais (PDF, XML, PNG, JPG - até 20 MB cada)</label><div id="fl">${EDIT?(NOTAS[EDIT]||[]).map(n=>`<div><a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>${ME.role=='admin'?` <button class="btn s o" onclick="delNota(${n.id})">remover</button>`:''}</div>`).join(''):''}</div><input type="file" id="f-files" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div><div class="err" id="fe"></div>
 <button class="btn" onclick="salvar()">Salvar</button> <button class="btn o" onclick="$('#fm').innerHTML=''">Cancelar</button></div>`;bol();$('#f-produto').focus()}
 document.addEventListener('keydown',e=>{if(e.key=='Escape'&&$('#fm'))$('#fm').innerHTML=''});
 function bol(){const f=FORMAS.find(x=>x.nome==$('#f-forma').value);document.querySelectorAll('.b').forEach(e=>e.classList.toggle('hide',!(f&&f.tipo=='boleto')))}
@@ -203,7 +257,7 @@ async function delCfg(t,i){const n=t=='setores'?SETORES[i]:FORMAS[i].nome;if(!co
 async function del(i){if(confirm('Excluir esta compra?')){await api('compras/'+i,'DELETE');load()}}
 const isBol=r=>(FORMAS.find(f=>f.nome==r.forma)||{}).tipo=='boleto';
 const devCell=r=>!r.devolucao?'':r.status=='Concluído'?`<span class="tag ok">Devolvido</span><br>${R(r.devolucao)} → saldo MP`:`<span class="tag an">Aguardando boleto</span><br>${R(r.devolucao)} <small>(entra no saldo quando o boleto for Concluído)</small>`;
-const btnDev=r=>isBol(r)?(r.devolucao?`<button class="btn s o" onclick="devolver(${r.id},1)">Desfazer devolução</button> `:`<button class="btn s o" onclick="devolver(${r.id})">Devolver tudo</button> `):'';
+const btnDev=r=>isBol(r)?(r.devolucao?`<button class="btn s o" onclick="devolver(${r.id},1)">Desfazer devolução</button>`:`<button class="btn s o" onclick="devolver(${r.id})">Devolver tudo</button>`):'';
 async function devolver(id,desfazer){const r=DATA.find(x=>x.id==id);if(!desfazer&&!confirm('Devolver o valor total ('+R(r.valor)+') de "'+r.produto+'"?'+(r.status=='Concluído'?' O valor volta ao saldo Mercado Pago.':' O valor entra no saldo quando o boleto for marcado como Concluído.')))return;try{await api('devolver/'+id,'POST',{desfazer:desfazer?1:0});load()}catch(e){alert(e.message)}}
 new MutationObserver(()=>document.querySelectorAll('input:not([autocomplete]),textarea:not([autocomplete])').forEach(e=>e.setAttribute('autocomplete','off'))).observe(document.body,{childList:true,subtree:true});
 boot()""" + '</script></body></html>')
