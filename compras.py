@@ -2,7 +2,7 @@
 """NexLog Compras (Mercado Livre) - módulo do NexLog Hub. Não roda sozinho: execute  python nexlog.py"""
 import csv, io, os, shutil, secrets, sqlite3
 from urllib.parse import unquote, quote, urlparse, parse_qs
-from tema import CSS, JS_COMUM
+from tema import CSS, JS_COMUM, HEAD_TEMA
 import seguranca
 
 BASE = ""    # pasta do hub (definida pelo hub)
@@ -191,7 +191,7 @@ def handle(h, c, m, sub, u, papel):
 
 
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>NexLog Compras</title><style>' + CSS +
+        '<title>NexLog Compras</title>' + HEAD_TEMA + '<style>' + CSS +
         '#fm:not(:empty){position:fixed;inset:0;background:#0008;z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 3vw}#fm .card{width:min(900px,100%);margin:0}'
         'main{padding:20px 2vw}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
         'table.fx th{position:sticky;top:0;z-index:2}.ac{display:flex;flex-wrap:wrap;gap:4px}.ac .btn{padding:4px 9px;font-size:12px;text-align:center;flex:1 1 auto}.hero{padding:26px 40px}'
@@ -201,17 +201,15 @@ async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,
  if(r.status==401){location='/';throw new Error('Sessão expirada')}
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
 async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ME.role=(ME.apps.find(a=>a.id=='compras')||{}).papel||'user';shell();avisoBackup()}
-function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top">NexLog — Controle de compras (Mercado Livre)</div>
-<div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="logout()">Sair</button></div>
-<div class="ov" id="ov" onclick="menuFechar()"></div>
-<div class="dr" id="dr"><div class="dh"><img src="/logo.png" alt="" onerror="this.style.display='none'"><button class="btn s o" onclick="menuFechar()">✕</button></div>
-<a class="btn" href="/">Hub</a><button class="btn" id="n-compras" onclick="go('compras')">Compras</button>${adm?'<button class="btn" id="n-cfg" onclick="go(\'cfg\')">Cadastros</button>':''}<hr><a class="btn" href="/compras/api/export.csv">Exportar CSV</a>${adm?'<a class="btn" href="/#historico-compras">Histórico de edições</a>':''}</div><main id="m"></main>`;go(VIEW)}
-async function logout(){await fetch('/api/logout',{method:'POST'});location='/'}
-function go(v){VIEW=v;menuFechar();document.querySelectorAll('.dr button.btn').forEach(a=>a.classList.toggle('on',a.id=='n-'+v));v=='compras'?load():cfg()}
+function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top"><span>NexLog — Controle de compras (Mercado Livre)</span>${TEMA_BTN}</div>
+<div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
+${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'},{id:'compras',t:'Compras',ic:'compras'}].concat(adm?[{id:'cfg',t:'Cadastros',ic:'cad'}]:[]).concat([{s:'Ferramentas'},{href:'/compras/api/export.csv',t:'Exportar CSV',ic:'csv'}]).concat(adm?[{href:'/#historico-compras',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go(VIEW)}
+async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
+function go(v){VIEW=v;menuFechar();marcaMenu(v);v=='compras'?load():cfg()}
 async function load(){const j=await api('compras');DATA=j.compras;SALDO=j.saldo;NOTAS=j.notas;SETORES=j.setores;FORMAS=j.formas;drawCompras()}
 function drawCompras(){
 $('#m').innerHTML=`<div class="hero"><div><h1>Compras</h1><p>Lançamentos do Mercado Livre</p></div>
-<div class="k">Total lançado<br><b id="k-tot"></b><br><small id="k-sub" class="muted"></small></div><div class="k">Boletos em análise<br><b id="k-pend"></b></div><div class="k">Saldo Mercado Pago<br><b style="color:${SALDO<0?'#c0392b':'var(--gd)'}">${R(SALDO)}</b></div></div>
+<div class="k">Total lançado<br><b id="k-tot"></b><br><small id="k-sub" class="muted"></small></div><div class="k">Boletos em análise<br><b id="k-pend"></b></div><div class="k">Saldo Mercado Pago<br><b style="color:${SALDO<0?'var(--er)':'var(--gd)'}">${R(SALDO)}</b></div></div>
 <div class="card"><div class="fhead"><input class="busca" id="q" placeholder="Buscar produto, observação ou NF..." value="${E(F.q)}" oninput="F.q=this.value;tabela()"><button class="btn" onclick="abrirForm()">+ Nova compra</button>
 <div class="fwrap"><button class="btn o" onclick="filtrosAbrir(this)">Filtros<span class="badge" id="fcnt"></span></button><div class="fpanel hide">
 <div class="gr"><div><label>De</label><input type="date" id="fde" value="${F.de}" onchange="F.de=this.value;tabela()"></div><div><label>Até</label><input type="date" id="fate" value="${F.ate}" onchange="F.ate=this.value;tabela()"></div>

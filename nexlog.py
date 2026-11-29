@@ -6,7 +6,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
 import wms, compras, seguranca
-from tema import CSS, LOGO, JS_COMUM
+from tema import CSS, LOGO, JS_COMUM, HEAD_TEMA
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "nexlog.db")
@@ -434,10 +434,10 @@ class H(BaseHTTPRequestHandler):
 
 
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>NexLog</title><style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""
+        '<title>NexLog</title>' + HEAD_TEMA + '<style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""
 const $=s=>document.querySelector(s),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let ME;async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json();if(!r.ok){const e=new Error(j.erro||'Erro');e.status=r.status;throw e}return j}
-const TOPO='<div class="top">NexLog — Hub de aplicativos</div>',hero=(t,s)=>`<div class="hero"><div><h1>${t}</h1><p>${s}</p></div></div>`;
+const TOPO='<div class="top"><span>NexLog — Hub de aplicativos</span>'+TEMA_BTN+'</div>',hero=(t,s)=>`<div class="hero"><div><h1>${t}</h1><p>${s}</p></div></div>`;
 function loginView(msg=''){$('#app').innerHTML=TOPO+`<div class="login card"><h2 style="color:var(--g)">Entrar</h2><label>Usuário</label><input id="u" autocomplete="username"><br><br><label>Senha</label><input id="p" type="password" autocomplete="current-password"><div class="err">${E(msg)}</div>
 <button class="btn" style="width:100%" onclick="doLogin()">Entrar</button><p style="font-size:13px">Sem acesso ou esqueceu a senha? Fale com o administrador.</p></div>`;$('#p').onkeydown=e=>{if(e.key=='Enter')doLogin()};$('#u').focus()}
 async function doLogin(){try{await api('login','POST',{username:$('#u').value,password:$('#p').value});boot()}catch(e){loginView(e.message)}}

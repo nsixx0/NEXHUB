@@ -14,6 +14,7 @@ Roda em um único PC (ou servidor) da empresa e é acessado pelo navegador por q
 - [Instalação e primeiro acesso](#instalação-e-primeiro-acesso)
 - [Rodando em segundo plano (Windows)](#rodando-em-segundo-plano-windows)
 - [Módulo Compras](#módulo-compras)
+- [Aparência: modo claro e escuro](#aparência-modo-claro-e-escuro)
 - [Módulo Estoque](#módulo-estoque)
 - [Usuários e permissões](#usuários-e-permissões)
 - [Dados, anexos e backup](#dados-anexos-e-backup)
@@ -144,6 +145,10 @@ Controle dos lançamentos de compras feitas no Mercado Livre.
 
 **Quem pode o quê**: qualquer usuário com acesso lança e edita compras; **só o administrador exclui** compras e remove arquivos anexos.
 
+## Aparência: modo claro e escuro
+
+O botão no topo (lua/sol) alterna entre **modo claro e escuro** em Hub, Compras e Estoque. A escolha fica salva no navegador de cada pessoa e vale para os três aplicativos. O **menu lateral** (botão ☰) tem ícones, seção ativa destacada e botão de fechar redondo.
+
 ## Módulo Estoque
 
 Controle de movimentações de itens (WMS simples).
@@ -151,7 +156,7 @@ Controle de movimentações de itens (WMS simples).
 - **Itens** com código (gerado automaticamente se não informado), nome, unidade, estoque mínimo, localização e **categoria**.
 - **Categoria Consumível**: o cadastro pede o **prazo de validade em dias**. Nas entradas desse item, a data de validade é calculada sozinha (data da entrada + dias), podendo ser alterada. Itens de outras categorias não têm validade.
 - **Entradas**: quantidade, valor unitário, validade, fornecedor, nota fiscal e anexos. A primeira entrada de um item novo já cria o item.
-- **Saídas**: quantidade, setor, motivo. O sistema considera que a saída consome primeiro o lote que **vence antes** (FEFO).
+- **Saídas**: quantidade, setor, motivo, número da **requisição** e anexo da **requisição dos itens** (PDF, XML, PNG ou JPG) no lugar da nota fiscal. O sistema considera que a saída consome primeiro o lote que **vence antes** (FEFO).
 - **Saldo** calculado a partir das movimentações, com alerta de item **abaixo do mínimo**.
 - **Controle de validade** por lote com saldo restante.
 - **Painel (dashboard)** por período (em **Filtros**): itens, itens abaixo do mínimo, lotes vencidos/a vencer em 30 dias, saídas por setor, itens mais retirados e entradas/saídas por mês.
@@ -159,6 +164,7 @@ Controle de movimentações de itens (WMS simples).
 - **Popup de detalhes**: ao clicar em um lançamento (Histórico) ou em um item (Estoque/Painel), abre uma janela com os dados do lançamento, saldo, custo médio, consumo de 30/90 dias, consumo mensal, cobertura estimada, última compra, lotes/validades e últimas movimentações.
 - **Inventário** (qualquer usuário): você informa a quantidade contada de cada produto e o sistema lança a **diferença como ajuste** (marcado como *Inventário*, com o nome de quem contou). Ajustes de inventário **não entram no consumo** nem nas sugestões de reposição.
 - **Reposição**: lista do que precisa ser comprado para cobrir um número de meses de consumo, com **PDF** para imprimir.
+- **Etiquetas de código de barras** (menu *Etiquetas*): escolha os itens e a quantidade de cópias, o **modelo** (Nome + código, Só código de barras, Completa com localização/unidade, Prateleira), o **papel** (rolo de impressora térmica ou folha A4 com várias etiquetas) e o **tamanho** (30×20, 40×25, 50×30, 60×40, 80×50, 100×50, 100×70, 100×150 mm ou personalizado). Há pré-visualização em tamanho real. O código é **Code 128**, gerado no próprio navegador (sem internet), e lê em qualquer leitor comum. Na janela de impressão deixe a escala em 100% e as margens em "Nenhuma" (rolo). Também dá para imprimir a etiqueta de um item direto do popup de detalhes.
 - **Exportação CSV** das movimentações e **modelos** de PDF/CSV configuráveis pelo administrador (incluindo logo).
 - Uma entrada não pode ser excluída se já houver saídas que dependem dela.
 

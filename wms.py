@@ -3,7 +3,7 @@
 import copy, csv, io, json, os, math, re, secrets, sqlite3, struct, zlib
 from datetime import date, timedelta
 from urllib.parse import urlparse, parse_qs, unquote, quote
-from tema import CSS, JS_COMUM
+from tema import CSS, JS_COMUM, HEAD_TEMA
 import seguranca
 
 ANEXOS = ""  # definido pelo hub (pasta das notas fiscais)
@@ -22,7 +22,7 @@ def init(c):
     CREATE INDEX IF NOT EXISTS ix_wms_mov_item ON wms_mov(item_id, data);
     CREATE TABLE IF NOT EXISTS wms_config(chave TEXT PRIMARY KEY, valor TEXT);
     CREATE TABLE IF NOT EXISTS wms_notas(id INTEGER PRIMARY KEY, mov_id INTEGER, nome TEXT, arquivo TEXT, enviado_por TEXT, enviado_em TEXT);""")
-    for tb, col, ddl in (("wms_itens", "categoria", "TEXT DEFAULT ''"), ("wms_itens", "validade_dias", "INTEGER DEFAULT 0"), ("wms_mov", "inv", "INTEGER DEFAULT 0")):
+    for tb, col, ddl in (("wms_itens", "categoria", "TEXT DEFAULT ''"), ("wms_itens", "validade_dias", "INTEGER DEFAULT 0"), ("wms_mov", "inv", "INTEGER DEFAULT 0"), ("wms_notas", "tipo", "TEXT DEFAULT 'nf'")):
         if col not in [r[1] for r in c.execute(f"PRAGMA table_info({tb})")]: c.execute(f"ALTER TABLE {tb} ADD COLUMN {col} {ddl}")
     if not c.execute("SELECT 1 FROM wms_setores").fetchone():
         c.executemany("INSERT INTO wms_setores(nome) VALUES(?)", [(s,) for s in SETORES_INICIAIS])
@@ -564,7 +564,7 @@ def handle(h, c, m, sub, u, papel):
             c.execute("DELETE FROM wms_setores WHERE nome=?", (nome,)); c.commit(); h.log(u, "estoque", f"excluiu o setor «{nome}»"); return h.send({"ok": 1})
     if sub == "/api/mov" and m == "GET":
         rows = buscar_mov(c, q, 1000); nt = {}
-        for n in c.execute("SELECT id,mov_id,nome FROM wms_notas ORDER BY id"): nt.setdefault(n["mov_id"], []).append({"id": n["id"], "nome": n["nome"]})
+        for n in c.execute("SELECT id,mov_id,nome,tipo FROM wms_notas ORDER BY id"): nt.setdefault(n["mov_id"], []).append({"id": n["id"], "nome": n["nome"], "tipo": n["tipo"]})
         for r in rows: r["notas"] = nt.get(r["id"], [])
         return h.send({"mov": rows})
     if sub == "/api/mov" and m == "POST":
@@ -590,8 +590,10 @@ def handle(h, c, m, sub, u, papel):
     if sub.startswith("/api/anexo/"):
         i = int(sub.split("/")[-1])
         if m == "POST":
-            mv = c.execute("SELECT tipo FROM wms_mov WHERE id=?", (i,)).fetchone()
-            if not mv or mv["tipo"] != "entrada": return h.send({"erro": "A nota fiscal só pode ser anexada a uma entrada"}, 400)
+            mv = c.execute("SELECT tipo,inv FROM wms_mov WHERE id=?", (i,)).fetchone()
+            if not mv: return h.send({"erro": "Lançamento não encontrado"}, 404)
+            if mv["inv"]: return h.send({"erro": "Ajustes de inventário não têm anexos"}, 400)
+            tp = "nf" if mv["tipo"] == "entrada" else "req"  # entrada: nota fiscal | saída: requisição dos itens
             nome = os.path.basename(unquote(q.get("nome", "nota")))[-150:]
             ext = os.path.splitext(nome)[1].lower()
             if ext not in EXT_OK: return h.send({"erro": "Formato não permitido (use PDF, XML, PNG ou JPG)"}, 400)
@@ -599,15 +601,15 @@ def handle(h, c, m, sub, u, papel):
             if not seguranca.anexo_ok(ext, dados): return h.send({"erro": "O conteúdo do arquivo não corresponde ao formato informado"}, 400)
             arq = f"{i}_{secrets.token_hex(4)}_" + "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in nome)
             with open(os.path.join(ANEXOS, arq), "wb") as fh: fh.write(dados)
-            c.execute("INSERT INTO wms_notas(mov_id,nome,arquivo,enviado_por,enviado_em) VALUES(?,?,?,?,datetime('now','localtime'))", (i, nome, arq, u["nome"]))
-            c.commit(); h.log(u, "estoque", f"anexou a nota «{nome}» à entrada #{i}"); return h.send({"ok": 1})
+            c.execute("INSERT INTO wms_notas(mov_id,nome,arquivo,enviado_por,enviado_em,tipo) VALUES(?,?,?,?,datetime('now','localtime'),?)", (i, nome, arq, u["nome"], tp))
+            c.commit(); h.log(u, "estoque", f"anexou {'a nota fiscal' if tp == 'nf' else 'a requisição'} «{nome}» ao lançamento #{i}"); return h.send({"ok": 1})
         r = c.execute("SELECT * FROM wms_notas WHERE id=?", (i,)).fetchone()
         if not r: return h.send({"erro": "Arquivo não encontrado"}, 404)
         if m == "DELETE":
             if not adm: return h.send({"erro": "Somente o administrador remove arquivos"}, 403)
             try: os.remove(os.path.join(ANEXOS, r["arquivo"]))
             except OSError: pass
-            c.execute("DELETE FROM wms_notas WHERE id=?", (i,)); c.commit(); h.log(u, "estoque", f"removeu a nota «{r['nome']}»"); return h.send({"ok": 1})
+            c.execute("DELETE FROM wms_notas WHERE id=?", (i,)); c.commit(); h.log(u, "estoque", f"removeu {'a nota fiscal' if r['tipo'] == 'nf' else 'a requisição'} «{r['nome']}»"); return h.send({"ok": 1})
         ct, cab = seguranca.cabecalhos_download(os.path.splitext(r["arquivo"])[1], r["nome"], quote)
         with open(os.path.join(ANEXOS, os.path.basename(r["arquivo"])), "rb") as fh:
             return h.send(fh.read(), ctype=ct, extra=cab)
@@ -661,7 +663,7 @@ def handle(h, c, m, sub, u, papel):
 
 # ---------- interface ----------
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>NexLog Estoque</title><style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const $=s=>document.querySelector(s),API='/estoque/api/';
+        '<title>NexLog Estoque</title>' + HEAD_TEMA + '<style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const $=s=>document.querySelector(s),API='/estoque/api/';
 const E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase();
 const R=v=>(+v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),Q=v=>(+v||0).toLocaleString('pt-BR',{maximumFractionDigits:3}),D=s=>s?s.split('-').reverse().join('/'):'';
@@ -674,17 +676,16 @@ const hero=(t,s,ks='')=>`<div class="hero"><div><h1>${t}</h1><p>${s}</p></div>${
 const kp=(t,v,cor='',id='')=>`<div class="k">${t}<br><b${id?` id="${id}"`:''}${cor?` style="color:${cor}"`:''}>${v}</b></div>`;
 const fpanel=(inner,acoes='')=>`<div class="fwrap"><button class="btn o" onclick="filtrosAbrir(this)">Filtros<span class="badge" id="fcnt"></span></button><div class="fpanel hide">${inner}<div class="acoes">${acoes}<button class="btn s" onclick="filtrosFechar()">Fechar</button></div></div></div>`;
 const setCnt=n=>{const b=$('#fcnt');if(b)b.textContent=n||''};
-const NAV=[['painel','Painel'],['estoque','Estoque'],['mov','Movimentar'],['hist','Histórico'],['inv','Inventário'],['repo','Reposição'],['cad','Cadastros']];
+const NAV=[['painel','Painel','painel'],['estoque','Estoque','estoque'],['mov','Movimentar','mov'],['hist','Histórico','hist'],['inv','Inventário','inv'],['repo','Reposição','repo'],['etq','Etiquetas','etq'],['cad','Cadastros','cad']];
 async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ADM=(ME.apps.find(a=>a.id=='estoque')||{}).papel=='admin';
- $('#app').innerHTML=`<div class="top">NexLog — Controle de estoque</div><div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
-<div class="ov" id="ov" onclick="menuFechar()"></div><div class="dr" id="dr"><div class="dh"><img src="/logo.png" alt="" onerror="this.style.display='none'"><button class="btn s o" onclick="menuFechar()">✕</button></div><a class="btn" href="/">Hub</a>
-${NAV.concat(ADM?[['modelos','Modelos']]:[]).map(([k,t])=>`<button class="btn" id="n-${k}" onclick="go('${k}')">${t}</button>`).join('')}<hr>${ADM?'<a class="btn" href="/#historico-estoque">Histórico de edições</a>':''}</div><main id="m"></main>`;go('painel');avisoBackup()}
+ $('#app').innerHTML=`<div class="top"><span>NexLog — Controle de estoque</span>${TEMA_BTN}</div><div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
+${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
 async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.setores;FORN=j.fornecedores;LOCAIS=j.locais;UNIDS=[...new Set([...UNID,...ITENS.map(i=>i.unidade)])]}
 function selNovo(id,lista,val,ph){const l=[...new Set([...lista,...(val&&!lista.includes(val)?[val]:[])])];return `<select id="${id}" onchange="novoSel('${id}')"><option value="">${ph}</option>${l.map(x=>`<option ${x==val?'selected':''}>${E(x)}</option>`).join('')}<option value="__novo">+ Novo...</option></select><input id="${id}-n" class="hide" placeholder="Digite o novo valor" style="margin-top:6px">`}
 function novoSel(id){const n=$('#'+id).value=='__novo';$('#'+id+'-n').classList.toggle('hide',!n);if(n)$('#'+id+'-n').focus()}
 const vSel=id=>$('#'+id).value=='__novo'?$('#'+id+'-n').value.trim():$('#'+id).value;
-function go(v){menuFechar();filtrosFechar();document.querySelectorAll('.dr button.btn').forEach(a=>a.classList.toggle('on',a.id=='n-'+v));({painel,estoque,mov,hist,inv:inventario,repo,cad,modelos})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
+function go(v){menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
 const bars=(a,lab,fmt,key,cls='')=>{const mx=Math.max(...a.map(x=>x[key]||0),1);return a.length?a.map(x=>`<div class="br"><span title="${E(x[lab])}">${E(x[lab]||'—')}</span><div class="bb ${cls}"><i style="width:${(x[key]||0)/mx*100}%"></i></div><b>${fmt(x)}</b></div>`).join(''):'<p class="muted">Sem dados no período.</p>'};
 const rapidos=(fn)=>`<div class="rap"><button class="btn s o" onclick="${fn}(0)">Este mês</button><button class="btn s o" onclick="${fn}(-1)">Mês passado</button><button class="btn s o" onclick="${fn}(30)">Últimos 30 dias</button><button class="btn s o" onclick="${fn}(null)">Todo o período</button></div>`;
 const rangeRap=off=>{if(off===null)return ['',''];if(off===30){const h=new Date(),a=new Date(h.getFullYear(),h.getMonth(),h.getDate()-30);return [isoData(a),isoData(h)]}return periodoMes(off)};
@@ -693,7 +694,7 @@ function pPer(off){const [a,b]=rangeRap(off);PF={de:a||'2000-01-01',ate:b||isoDa
 function pAplicar(){PF={de:$('#pde').value||PF.de,ate:$('#pate').value||PF.ate};painel()}
 async function painel(){const hj=isoData(new Date());if(!PF.de)PF={de:hj.slice(0,8)+'01',ate:hj};const j=await api(`dashboard?de=${PF.de}&ate=${PF.ate}`);
 const mx=Math.max(...j.mensal.map(x=>Math.max(x.entradas,x.saidas)),1),mr=(l,v,cls,t)=>`<div class="br"><span>${l}</span><div class="bb ${cls}"><i style="width:${v/mx*100}%"></i></div><b>${t}</b></div>`;
-$('#m').innerHTML=hero('Painel','Quantidade de saídas por setor e por item',kp('Itens cadastrados',j.n_itens)+kp('Abaixo do mínimo',j.n_abaixo,j.n_abaixo?'#c0392b':'')+kp('Lotes vencidos / a vencer (30 d)',j.n_vencidos+' / '+j.n_vencendo,j.n_vencidos?'#c0392b':'')+kp('Saídas no período',j.n_saidas))+
+$('#m').innerHTML=hero('Painel','Quantidade de saídas por setor e por item',kp('Itens cadastrados',j.n_itens)+kp('Abaixo do mínimo',j.n_abaixo,j.n_abaixo?'var(--er)':'')+kp('Lotes vencidos / a vencer (30 d)',j.n_vencidos+' / '+j.n_vencendo,j.n_vencidos?'var(--er)':'')+kp('Saídas no período',j.n_saidas))+
 `<div class="card"><div class="fhead"><b>Período: ${D(PF.de)} a ${D(PF.ate)}</b><span class="muted">${j.n_entradas} entrada(s) e ${j.n_saidas} saída(s) no período</span>${fpanel(`<div class="gr"><div><label>De</label><input type="date" id="pde" value="${PF.de}"></div><div><label>Até</label><input type="date" id="pate" value="${PF.ate}"></div></div>${rapidos('pPer')}`,'<button class="btn s" onclick="pAplicar()">Aplicar</button>')}</div></div>
 ${j.validade.length?`<div class="card tw"><h3>Validade (vencidos e a vencer em 30 dias)</h3><table><tr><th>Item</th><th>Validade</th><th class="num">Qtd no lote</th><th>Situação</th></tr>${j.validade.map(x=>`<tr class="clk" onclick="itemPopup(${x.item_id})"><td>${E(x.nome)}<br><small>${E(x.codigo)}</small></td><td>${D(x.validade)}</td><td class="num">${Q(x.qtd)} ${E(x.unidade)}</td><td><span class="tag ${x.dias<0?'r':'w'}">${x.dias<0?'Vencido há '+(-x.dias)+' d':x.dias==0?'Vence hoje':'Vence em '+x.dias+' d'}</span></td></tr>`).join('')}</table></div>`:''}
 <div class="gr2"><div class="card"><h3>Saídas por setor</h3>${bars(j.por_setor,'setor',x=>x.n+' saída(s) · '+x.itens+' item(ns)','n')}</div>
@@ -711,22 +712,23 @@ $('#tb').innerHTML=rows.length?`<table><tr><th>Código</th><th>Item</th><th>Loca
 const kv=(t,v)=>`<div>${t}<b>${v}</b></div>`;
 async function itemPopup(id,movId){try{const j=await api('item/'+id+'/resumo'),i=j.item,m=movId?MOVS.find(x=>x.id==movId):null,u=E(i.unidade);
 let h=`<h2>${E(i.nome)}</h2><small class="muted">${E(i.codigo)}${i.localizacao?' · Local: '+E(i.localizacao):''}${i.categoria=='consumivel'?' · Consumível ('+i.validade_dias+' dias de validade)':''}</small>`;
-if(m)h+=`<h3 style="margin:14px 0 0">Este lançamento</h3><div class="kv">${kv('Tipo',m.tipo=='entrada'?'Entrada':'Saída')+kv('Data',D(m.data))+kv('Quantidade',Q(m.qtd)+' '+u)+kv('Valor unitário',R(m.valor_unit))+kv('Total',R(m.qtd*m.valor_unit))+(m.validade?kv('Validade',D(m.validade)):'')+kv(m.tipo=='entrada'?'Fornecedor':'Setor',E(m.tipo=='entrada'?m.fornecedor:m.setor)||'—')+kv('Nota fiscal',m.nf?'NF '+E(m.nf):'—')+kv('Lançado por',E(m.usuario))+kv('Registrado em',E(m.criado_em))}</div>${m.motivo?`<p><b>Motivo/obs.:</b> ${E(m.motivo)}</p>`:''}${m.notas&&m.notas.length?`<p>${m.notas.map(n=>`<a href="${API}anexo/${n.id}" target="_blank">${E(n.nome)}</a>`).join(' · ')}</p>`:''}`;
+if(m)h+=`<h3 style="margin:14px 0 0">Este lançamento</h3><div class="kv">${kv('Tipo',m.tipo=='entrada'?'Entrada':'Saída')+kv('Data',D(m.data))+kv('Quantidade',Q(m.qtd)+' '+u)+kv('Valor unitário',R(m.valor_unit))+kv('Total',R(m.qtd*m.valor_unit))+(m.validade?kv('Validade',D(m.validade)):'')+kv(m.tipo=='entrada'?'Fornecedor':'Setor',E(m.tipo=='entrada'?m.fornecedor:m.setor)||'—')+kv(m.tipo=='entrada'?'Nota fiscal':'Requisição',(m.nf?(m.tipo=='entrada'?'NF ':'Nº ')+E(m.nf):'—')+(m.notas&&m.notas.length?'<br><span style="font-size:12px;font-weight:400">'+m.notas.map(n=>`<a href="${API}anexo/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')+'</span>':(m.inv?'':'<br><span style="font-size:12px;font-weight:400" class="muted">sem anexo</span>')))+kv('Lançado por',E(m.usuario))+kv('Registrado em',E(m.criado_em))}</div>${m.motivo?`<p><b>Motivo/obs.:</b> ${E(m.motivo)}</p>`:''}`;
 h+=`<h3 style="margin:14px 0 0">Situação do item</h3><div class="kv">${kv('Saldo atual',Q(i.saldo)+' '+u)+kv('Estoque mínimo',Q(i.minimo))+kv('Custo médio',R(i.custo))+kv('Consumo (30 dias)',Q(j.consumo_30)+' '+u)+kv('Consumo (90 dias)',Q(j.consumo_90)+' '+u)+kv('Consumo mensal médio',Q(j.taxa)+' '+u)+kv('Cobertura estimada',j.cobertura_dias==null?'—':j.cobertura_dias+' dias')+kv('Total de entradas',Q(j.total_entradas)+' '+u)+kv('Total de saídas',Q(j.total_saidas)+' '+u)+kv('Última compra',j.ultima?Q(j.ultima.qtd)+' '+u+' em '+D(j.ultima.data):'—')}</div>`;
 if(j.lotes.some(l=>l.validade))h+=`<h3 style="margin:14px 0 4px">Lotes e validades</h3><table><tr><th>Validade</th><th class="num">Saldo do lote</th></tr>${j.lotes.map(l=>`<tr><td>${l.validade?D(l.validade):'sem validade'}</td><td class="num">${Q(l.qtd)} ${u}</td></tr>`).join('')}</table>`;
 h+=`<h3 style="margin:14px 0 4px">Últimas movimentações</h3><div class="tw"><table><tr><th>Data</th><th>Tipo</th><th class="num">Qtd</th><th>Setor / Fornecedor</th><th>Usuário</th></tr>${j.movs.map(x=>`<tr><td>${D(x.data)}</td><td><span class="tag ${x.tipo=='entrada'?'ok':'w'}">${x.inv?'Inventário':x.tipo=='entrada'?'Entrada':'Saída'}</span></td><td class="num">${Q(x.qtd)} ${u}</td><td>${E(x.tipo=='entrada'?x.fornecedor:x.setor)}</td><td>${E(x.usuario)}</td></tr>`).join('')||'<tr><td colspan="5">Sem movimentações.</td></tr>'}</table></div>`;
-popup(h)}catch(e){alert(e.message)}}
+h+=`<div style="margin-top:14px"><button class="btn s" onclick="etqItem(${i.id})">${ico('etq')} Imprimir etiqueta deste item</button></div>`;popup(h)}catch(e){alert(e.message)}}
 /* ---------- Movimentar ---------- */
 async function mov(){await carregar();const hj=isoData(new Date());
 $('#m').innerHTML=hero('Movimentar','Entradas (compras) e saídas (consumo por setor)')+`<div class="seg"><button id="t-entrada" onclick="setTipo('entrada')">Entrada</button><button id="t-saida" onclick="setTipo('saida')">Saída</button></div>
 <div class="card"><div class="gr"><div style="grid-column:span 2"><label>Item</label><input id="f-busca" placeholder="Filtrar por nome ou código (ou leia o código de barras e tecle Enter)" oninput="montaItens()" onkeydown="buscaKey(event)" style="margin-bottom:6px"><select id="f-item" onchange="infoItem()"></select><small id="info"></small></div>
 <div><label>Data</label><input type="date" id="f-data" value="${hj}"></div><div><label>Quantidade</label><input type="number" step="any" min="0" id="f-qtd"></div>
 <div class="e"><label>Valor unitário (R$)</label><input type="number" step="0.01" min="0" id="f-vu"></div><div class="e"><label>Validade</label><input type="date" id="f-val"><small class="muted" id="f-val-d"></small></div><div class="e"><label>Nº da nota fiscal</label><input id="f-nf"></div><div class="e"><label>Fornecedor</label>${selNovo('f-forn',FORN,'','Selecione...')}</div>
-<div class="s"><label>Setor de destino</label><select id="f-setor"><option value="">Selecione...</option>${SETORES.map(s=>`<option>${E(s)}</option>`).join('')}</select></div><div class="s" style="grid-column:span 2"><label>Motivo / observação</label><input id="f-motivo"></div></div>
+<div class="s"><label>Setor de destino</label><select id="f-setor"><option value="">Selecione...</option>${SETORES.map(s=>`<option>${E(s)}</option>`).join('')}</select></div><div class="s"><label>Nº da requisição</label><input id="f-req"></div><div class="s" style="grid-column:span 2"><label>Motivo / observação</label><input id="f-motivo"></div></div>
 <div id="novo" class="hide" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--l)"><h3 style="margin-top:0">Novo item — primeira entrada</h3><div class="gr"><div><label>Código</label><input id="n-cod"><small>Gerado automaticamente. Apague e digite o código do fabricante, se preferir.</small></div><div style="grid-column:span 2"><label>Nome do item</label><input id="n-nome"></div>
 <div><label>Unidade</label>${selNovo('n-un',UNIDS,'un','Selecione...')}</div><div><label>Estoque mínimo</label><input type="number" step="any" min="0" id="n-min" value="0"></div><div><label>Localização</label>${selNovo('n-loc',LOCAIS,'','Sem localização')}</div>
 <div><label>Categoria</label><select id="n-cat" onchange="$('#n-vd-w').classList.toggle('hide',this.value!='consumivel')"><option value="">Material / outros (sem validade)</option><option value="consumivel">Consumível (tem validade)</option></select></div><div id="n-vd-w" class="hide"><label>Validade (dias)</label><input type="number" min="1" step="1" id="n-vd" placeholder="Ex.: 180"></div></div></div>
 <div class="e" style="margin:14px 0"><label>Notas fiscais (PDF, XML, PNG, JPG - até 20 MB cada)</label><input type="file" id="f-files" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div>
+<div class="s" style="margin:14px 0"><label>Requisição dos itens (PDF, foto ou XML - até 20 MB cada)</label><input type="file" id="f-reqs" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div>
 <div style="margin-top:14px"><button class="btn" onclick="salvarMov()">Registrar</button></div><div class="err" id="fe"></div><div class="okm" id="fo"></div></div>`;setTipo(TIPO)}
 function setTipo(t){TIPO=t;['entrada','saida'].forEach(x=>$('#t-'+x).classList.toggle('on',x==t));document.querySelectorAll('.e').forEach(e=>e.classList.toggle('hide',t!='entrada'));document.querySelectorAll('.s').forEach(e=>e.classList.toggle('hide',t!='saida'));montaItens()}
 function montaItens(){const q=N($('#f-busca').value),atual=$('#f-item').value,l=ITENS.filter(i=>!q||N(i.codigo+' '+i.nome).includes(q));
@@ -738,9 +740,9 @@ if(v=='__novo'&&!$('#n-cod').value)api('proximo-codigo').then(j=>{if(!$('#n-cod'
 $('#info').textContent=i?`Saldo atual: ${Q(i.saldo)} ${i.unidade}${i.localizacao?' · Local: '+i.localizacao:''}`:'';
 const d=$('#f-val-d');if(d)d.textContent=i&&i.categoria=='consumivel'?`Item consumível: se deixar em branco, a validade será a data + ${i.validade_dias} dias.`:''}
 async function salvarMov(){$('#fe').textContent=$('#fo').textContent='';const v=$('#f-item').value;if(!v)return $('#fe').textContent='Selecione o item';
-const b={tipo:TIPO,data:$('#f-data').value,qtd:$('#f-qtd').value,valor_unit:$('#f-vu').value,validade:$('#f-val').value,nf:$('#f-nf').value,fornecedor:vSel('f-forn'),setor:$('#f-setor').value,motivo:$('#f-motivo').value};
+const b={tipo:TIPO,data:$('#f-data').value,qtd:$('#f-qtd').value,valor_unit:$('#f-vu').value,validade:$('#f-val').value,nf:TIPO=='entrada'?$('#f-nf').value:$('#f-req').value,fornecedor:vSel('f-forn'),setor:$('#f-setor').value,motivo:$('#f-motivo').value};
 if(v=='__novo')b.novo_item={codigo:$('#n-cod').value.trim(),nome:$('#n-nome').value,unidade:vSel('n-un')||'un',minimo:$('#n-min').value,localizacao:vSel('n-loc'),categoria:$('#n-cat').value,validade_dias:$('#n-vd').value};else b.item_id=+v;
-try{const j=await api('mov','POST',b);let falhas=0;if(TIPO=='entrada')for(const f of $('#f-files').files){const r=await fetch(API+'anexo/'+j.id+'?nome='+encodeURIComponent(f.name),{method:'POST',body:f});if(!r.ok)falhas++}
+try{const j=await api('mov','POST',b);let falhas=0;for(const f of $(TIPO=='entrada'?'#f-files':'#f-reqs').files){const r=await fetch(API+'anexo/'+j.id+'?nome='+encodeURIComponent(f.name),{method:'POST',body:f});if(!r.ok)falhas++}
  await mov();$('#fo').textContent=(j.codigo_novo?`Item criado com o código ${j.codigo_novo}. `:'')+`Registrado. Saldo de ${j.nome}: ${Q(j.saldo)} ${j.unidade}`+(falhas?` (${falhas} anexo(s) não enviado(s))`:'')}catch(e){$('#fe').textContent=e.message}}
 /* ---------- Histórico ---------- */
 function hPer(off){const [a,b]=rangeRap(off);HF.de=a;HF.ate=b;$('#hd').value=a;$('#ha').value=b;hist2()}
@@ -758,8 +760,8 @@ const ent=rows.filter(r=>r.tipo=='entrada'&&!r.inv),sai=rows.filter(r=>r.tipo=='
 $('#h1').textContent=rows.length;$('#h2').textContent=it?Q(soma(ent))+un:ent.length+' lanç.';
 let c3=it?Q(soma(sai))+un:sai.length+' lanç.';if(it&&HF.de&&HF.ate){const dias=Math.max(1,(new Date(HF.ate)-new Date(HF.de))/864e5+1);c3+=` · ${Q(soma(sai)/(dias/30))}/mês`}
 $('#h3').textContent=c3;$('#h4').textContent=it?Q(it.saldo)+un:'—';setCnt([HF.item,HF.tipo,HF.setor,HF.de,HF.ate].filter(Boolean).length);
-$('#tb').innerHTML=rows.length?`<table><tr><th>Data</th><th>Tipo</th><th>Item</th><th class="num">Qtd</th><th class="num">Valor unit.</th><th class="num">Total</th><th>Validade</th><th>Setor / Fornecedor</th><th>Nota fiscal</th><th>Usuário</th><th></th></tr>${rows.map(r=>`<tr class="clk" onclick="rowClick(event,${r.id},${r.item_id})"><td>${D(r.data)}</td><td><span class="tag ${r.inv?'an':r.tipo=='entrada'?'ok':'w'}">${r.inv?'Inventário':r.tipo=='entrada'?'Entrada':'Saída'}</span></td><td>${E(r.item)}<br><small>${E(r.codigo)}</small></td><td class="num">${Q(r.qtd)} ${E(r.unidade)}</td><td class="num">${R(r.valor_unit)}</td><td class="num">${R(r.qtd*r.valor_unit)}</td><td>${D(r.validade)}</td><td>${E(r.tipo=='entrada'?r.fornecedor:r.setor)}${r.motivo?`<br><small>${E(r.motivo)}</small>`:''}</td>
-<td>${r.nf?'NF '+E(r.nf)+'<br>':''}${r.notas.map(n=>`<a href="${API}anexo/${n.id}" target="_blank">${E(n.nome)}</a>${ADM?` <a href="#" onclick="delNota(${n.id});return false">✕</a>`:''}`).join('<br>')}${r.tipo=='entrada'&&!r.inv?`<br><label class="btn s o" style="display:inline-block;margin:4px 0 0;cursor:pointer">+ NF<input type="file" hidden accept=".pdf,.xml,.png,.jpg,.jpeg" onchange="anexar(${r.id},this)"></label>`:''}</td><td>${E(r.usuario)}</td><td>${ADM?`<button class="btn s o" onclick="delMov(${r.id})">Excluir</button>`:''}</td></tr>`).join('')}</table>${MOVS.length>=1000?'<p class="muted">Mostrando as 1000 mais recentes; use os filtros de data.</p>':''}`:'<p>Nenhuma movimentação encontrada.</p>'}
+$('#tb').innerHTML=rows.length?`<table><tr><th>Data</th><th>Tipo</th><th>Item</th><th class="num">Qtd</th><th class="num">Valor unit.</th><th class="num">Total</th><th>Validade</th><th>Setor / Fornecedor</th><th>Nota fiscal / Requisição</th><th>Usuário</th><th></th></tr>${rows.map(r=>`<tr class="clk" onclick="rowClick(event,${r.id},${r.item_id})"><td>${D(r.data)}</td><td><span class="tag ${r.inv?'an':r.tipo=='entrada'?'ok':'w'}">${r.inv?'Inventário':r.tipo=='entrada'?'Entrada':'Saída'}</span></td><td>${E(r.item)}<br><small>${E(r.codigo)}</small></td><td class="num">${Q(r.qtd)} ${E(r.unidade)}</td><td class="num">${R(r.valor_unit)}</td><td class="num">${R(r.qtd*r.valor_unit)}</td><td>${D(r.validade)}</td><td>${E(r.tipo=='entrada'?r.fornecedor:r.setor)}${r.motivo?`<br><small>${E(r.motivo)}</small>`:''}</td>
+<td>${r.nf?(r.tipo=='entrada'?'NF ':'Req. ')+E(r.nf)+'<br>':''}${r.notas.map(n=>`<a href="${API}anexo/${n.id}" target="_blank">${E(n.nome)}</a>${ADM?` <a href="#" onclick="delNota(${n.id});return false">✕</a>`:''}`).join('<br>')}${!r.inv?`<br><label class="btn s o" style="display:inline-block;margin:4px 0 0;cursor:pointer">${r.tipo=='entrada'?'+ NF':'+ Requisição'}<input type="file" hidden accept=".pdf,.xml,.png,.jpg,.jpeg" onchange="anexar(${r.id},this)"></label>`:''}</td><td>${E(r.usuario)}</td><td>${ADM?`<button class="btn s o" onclick="delMov(${r.id})">Excluir</button>`:''}</td></tr>`).join('')}</table>${MOVS.length>=1000?'<p class="muted">Mostrando as 1000 mais recentes; use os filtros de data.</p>':''}`:'<p>Nenhuma movimentação encontrada.</p>'}
 async function anexar(id,el){const f=el.files[0];if(!f)return;const r=await fetch(API+'anexo/'+id+'?nome='+encodeURIComponent(f.name),{method:'POST',body:f});if(!r.ok)alert((await r.json()).erro);hist2()}
 async function delNota(i){if(confirm('Remover este arquivo?')){await api('anexo/'+i,'DELETE');hist2()}}
 async function delMov(i){if(confirm('Excluir esta movimentação? O saldo será recalculado.')){try{await api('mov/'+i,'DELETE');hist2()}catch(e){alert(e.message)}}}
@@ -769,15 +771,75 @@ $('#m').innerHTML=hero('Inventário','Conte o produto na prateleira e digite a q
 ${fpanel(`<div class="gr"><div><label>Localização</label><select onchange="VF.loc=this.value;tabInv()"><option value="">Todas</option>${LOCAIS.map(l=>`<option ${l==VF.loc?'selected':''}>${E(l)}</option>`).join('')}</select></div></div>`,`<button class="btn s o" onclick="VF={q:'',loc:''};inventario()">Limpar filtros</button>`)}</div><div class="okm" id="inv-ok"></div><div class="err" id="inv-er"></div><div class="tw" id="tb"></div></div>`;tabInv()}
 function tabInv(){const q=N(VF.q),rows=ITENS.filter(i=>N(i.codigo+' '+i.nome+' '+i.localizacao).includes(q)&&(!VF.loc||i.localizacao==VF.loc));setCnt(VF.loc?1:0);
 $('#tb').innerHTML=rows.length?`<table><tr><th>Código</th><th>Item</th><th>Local</th><th class="num">Saldo no sistema</th><th style="width:150px">Quantidade contada</th><th class="num">Diferença</th><th></th></tr>${rows.map(i=>`<tr><td>${E(i.codigo)}</td><td>${E(i.nome)}</td><td>${E(i.localizacao)}</td><td class="num"><b>${Q(i.saldo)}</b> ${E(i.unidade)}</td><td><input type="number" step="any" min="0" id="ct-${i.id}" oninput="invDif(${i.id})" onkeydown="if(event.key=='Enter')invSalvar(${i.id})"></td><td class="num" id="df-${i.id}">—</td><td><button class="btn s" onclick="invSalvar(${i.id})">Registrar</button></td></tr>`).join('')}</table>`:'<p>Nenhum item encontrado.</p>'}
-function invDif(id){const i=ITENS.find(x=>x.id==id),v=$('#ct-'+id).value,el=$('#df-'+id);if(v===''){el.textContent='—';el.style.color='';return}const d=Math.round((+v-i.saldo)*1e4)/1e4;el.textContent=d==0?'sem diferença':(d>0?'+':'')+Q(d)+' '+i.unidade;el.style.color=d==0?'':d>0?'var(--gd)':'#c0392b'}
+function invDif(id){const i=ITENS.find(x=>x.id==id),v=$('#ct-'+id).value,el=$('#df-'+id);if(v===''){el.textContent='—';el.style.color='';return}const d=Math.round((+v-i.saldo)*1e4)/1e4;el.textContent=d==0?'sem diferença':(d>0?'+':'')+Q(d)+' '+i.unidade;el.style.color=d==0?'':d>0?'var(--gd)':'var(--er)'}
 async function invSalvar(id){const i=ITENS.find(x=>x.id==id),v=$('#ct-'+id).value;$('#inv-ok').textContent=$('#inv-er').textContent='';if(v==='')return $('#inv-er').textContent='Digite a quantidade contada de "'+i.nome+'"';
 const d=Math.round((+v-i.saldo)*1e4)/1e4;if(!confirm(d==0?`Confirmar que "${i.nome}" está certo (${Q(i.saldo)} ${i.unidade})?`:`Registrar a contagem de "${i.nome}"?\nSistema: ${Q(i.saldo)} ${i.unidade}\nContado: ${Q(+v)} ${i.unidade}\nAjuste: ${d>0?'+':''}${Q(d)} ${i.unidade}`))return;
 try{const j=await api('inventario','POST',{item_id:id,contado:v});await carregar();tabInv();$('#inv-ok').textContent=j.dif==0?`${j.nome}: contagem confere, nenhum ajuste necessário.`:`${j.nome}: ajuste de ${j.dif>0?'+':''}${Q(j.dif)} ${j.unidade} registrado. Novo saldo: ${Q(j.saldo)} ${j.unidade}.`}catch(e){$('#inv-er').textContent=e.message}}
 /* ---------- Reposição ---------- */
 async function repo(){const meses=$('#mc')?.value||1,j=await api('reposicao?meses='+meses);
-$('#m').innerHTML=hero('Reposição','Itens abaixo do estoque mínimo e estimativa de compra',kp('Itens a repor',j.itens.length,j.itens.length?'#c0392b':''))+`<div class="card"><div class="fhead"><b>Cobertura: ${Q(meses)} mês(es)</b><a class="btn" target="_blank" href="${API}reposicao.pdf?meses=${meses}">Gerar PDF</a>${ADM?`<button class="btn o" onclick="go('modelos')">Personalizar modelos</button>`:''}
+$('#m').innerHTML=hero('Reposição','Itens abaixo do estoque mínimo e estimativa de compra',kp('Itens a repor',j.itens.length,j.itens.length?'var(--er)':''))+`<div class="card"><div class="fhead"><b>Cobertura: ${Q(meses)} mês(es)</b><a class="btn" target="_blank" href="${API}reposicao.pdf?meses=${meses}">Gerar PDF</a>${ADM?`<button class="btn o" onclick="go('modelos')">Personalizar modelos</button>`:''}
 ${fpanel(`<div class="gr"><div><label>Meses de cobertura</label><input type="number" id="mc" min="0" step="0.5" value="${meses}"></div></div>`,'<button class="btn s" onclick="repo()">Aplicar</button>')}</div><div class="tw">${j.itens.length?`<table><tr><th>Item</th><th class="num">Atual</th><th class="num">Mínimo</th><th>Última compra</th><th class="num">Consumido desde então</th><th class="num">Consumo mensal</th><th class="num">Sugestão de compra</th></tr>${j.itens.map(i=>`<tr><td>${E(i.nome)}<br><small>${E(i.codigo)}</small></td><td class="num">${Q(i.saldo)} ${E(i.unidade)}</td><td class="num">${Q(i.minimo)}</td><td>${i.ultima?Q(i.ultima.qtd)+' '+E(i.unidade)+' em '+D(i.ultima.data):'—'}</td><td class="num">${i.ultima?Q(i.consumido)+(i.dias==0?' (hoje)':' em '+i.dias+' d'):'—'}</td><td class="num">${Q(i.taxa)}</td><td class="num"><b>${Q(i.sugestao)} ${E(i.unidade)}</b><br><small class="muted" style="white-space:normal;display:block;max-width:260px">${E(i.calculo)}</small></td></tr>`).join('')}</table>`:'<p>Nenhum item abaixo do mínimo.</p>'}</div></div>
 <small class="muted">Sugestão = consumo médio mensal × meses de cobertura + (mínimo − atual), arredondada para cima. Consumo mensal = saídas dos últimos 30 a 90 dias, conforme o histórico do item (ajustes de inventário não contam). Sem consumo registrado, repete a última compra.</small>`}
+/* ---------- Etiquetas de código de barras ---------- */
+const C128='212222,222122,222221,121223,121322,131222,122213,122312,132212,221213,221312,231212,112232,122132,122231,113222,123122,123221,223211,221132,221231,213212,223112,312131,311222,321122,321221,312212,322112,322211,212123,212321,232121,111323,131123,131321,112313,132113,132311,211313,231113,231311,112133,112331,132131,113123,113321,133121,313121,211331,231131,213113,213311,213131,311123,311321,331121,312113,312311,332111,314111,221411,431111,111224,111422,121124,121421,141122,141221,112214,112412,122114,122411,142112,142211,241211,221114,413111,241112,134111,111242,121142,121241,114212,124112,124211,411212,421112,421211,212141,214121,412121,111143,111341,131141,114113,114311,411113,411311,113141,114131,311141,411131,211412,211214,211232,2331112'.split(',');
+/* Code 128 (subconjunto B; subconjunto C quando o código é só números em quantidade par). Devolve as larguras barra/espaço em módulos. */
+function code128(txt){txt=String(txt??'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^\x20-\x7e]/g,'-');if(!txt)txt=' ';
+ const vals=[];let start;
+ if(/^\d+$/.test(txt)&&txt.length%2==0&&txt.length>=4){start=105;for(let i=0;i<txt.length;i+=2)vals.push(+txt.slice(i,i+2))}
+ else{start=104;for(const ch of txt)vals.push(ch.charCodeAt(0)-32)}
+ let sum=start;vals.forEach((v,i)=>sum+=v*(i+1));
+ const seq=[start,...vals,sum%103,106],w=[];seq.forEach(v=>{for(const d of C128[v])w.push(+d)});return w}
+const QZ=10; /* zona de silêncio: 10 módulos de cada lado */
+function code128svg(txt){const w=code128(txt),tot=w.reduce((a,b)=>a+b,0)+2*QZ;let x=QZ,d='';
+ w.forEach((l,i)=>{if(i%2==0)d+=`M${x} 0h${l}v10h-${l}z`;x+=l});
+ return {svg:`<svg class="bc" viewBox="0 0 ${tot} 10" preserveAspectRatio="none" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg"><path d="${d}" fill="#000"/></svg>`,modulos:tot}}
+const ETQ_MODELOS={padrao:'Nome + código de barras',simples:'Somente código de barras',completa:'Completa (nome, local, unidade e código)',prateleira:'Prateleira (nome grande + local)'};
+const ETQ_TAMS=[[30,20],[40,25],[50,30],[60,40],[80,50],[100,50],[100,70],[100,150]];
+let ETQ={sel:{},cop:{},modelo:'padrao',tam:'50x30',w:50,h:30,papel:'rolo',q:''};
+try{Object.assign(ETQ,JSON.parse(localStorage.getItem('nx-etq')||'{}'),{sel:{},cop:{},q:''})}catch(e){}
+function etqSalva(){try{localStorage.setItem('nx-etq',JSON.stringify({modelo:ETQ.modelo,tam:ETQ.tam,w:ETQ.w,h:ETQ.h,papel:ETQ.papel}))}catch(e){}}
+function etqDim(){if(ETQ.tam=='custom')return [Math.min(300,Math.max(15,+ETQ.w||50)),Math.min(300,Math.max(10,+ETQ.h||30))];const [w,h]=ETQ.tam.split('x').map(Number);return [w,h]}
+function etqItens(){return ITENS.filter(i=>ETQ.sel[i.id]>0).map(i=>({it:i,n:ETQ.sel[i.id]}))}
+function etqHtml(it,W,H,modelo){const pad=+Math.max(1,Math.min(W,H)*0.06).toFixed(2),fs=+Math.max(2.3,Math.min(H*0.15,W*0.075)).toFixed(2),cs=+Math.max(2.1,fs*0.82).toFixed(2),b=code128svg(it.codigo),nome=E(it.nome),cod=E(it.codigo),loc=it.localizacao?E(it.localizacao):'';
+ const fm=(m)=>`font-size:${m}mm`;let inner,cls='etq';
+ if(modelo=='simples')inner=`${b.svg}<div class="c" style="${fm(cs)}">${cod}</div>`;
+ else if(modelo=='completa')inner=`<div class="n" style="${fm(fs)}">${nome}</div><div class="m" style="${fm(cs*0.9)}">${loc?'Local: '+loc+' · ':''}Un.: ${E(it.unidade)}</div>${b.svg}<div class="c" style="${fm(cs)}">${cod}</div>`;
+ else if(modelo=='prateleira'){cls+=' pr';const bigs=+Math.max(3,Math.min(H*0.2,W*0.11)).toFixed(2);inner=`<div class="big" style="${fm(bigs)}">${nome}</div>${loc?`<div class="n" style="${fm(bigs*0.78)}">${loc}</div>`:''}<div style="flex:0 0 38%;display:flex;flex-direction:column;margin-top:.8mm">${b.svg}<div class="c" style="${fm(cs)};text-align:center">${cod}</div></div>`}
+ else inner=`<div class="n" style="${fm(fs)}">${nome}</div>${b.svg}<div class="c" style="${fm(cs)}">${cod}</div>`;
+ return `<div class="${cls}" style="width:${W}mm;height:${H}mm;padding:${pad}mm;gap:.5mm">${inner}</div>`}
+async function etq(){await carregar();document.body.classList.remove('etq-rolo','etq-folha');
+ $('#m').innerHTML=hero('Etiquetas','Gere etiquetas com código de barras (Code 128) para imprimir',kp('Itens selecionados','0','','e-n')+kp('Etiquetas a imprimir','0','','e-t'))+`<div class="etq-grid" id="etq-ui"><div class="card"><h3 style="margin-top:0">1. Escolha os itens</h3><div class="bar"><input id="e-q" placeholder="Buscar item, código ou local..." oninput="ETQ.q=this.value;etqLista()"></div>
+<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><button class="btn s o" onclick="etqTodos(1)">Selecionar todos</button><button class="btn s o" onclick="etqTodos(0)">Limpar</button><span style="flex:1"></span><label style="margin:0;display:flex;align-items:center;gap:6px">Cópias p/ todos <input type="number" min="1" max="500" value="1" id="e-cp" style="width:64px;padding:4px 6px"></label><button class="btn s" onclick="etqCopias()">Aplicar</button></div><div class="etq-list" id="e-lista"></div></div>
+<div class="card"><h3 style="margin-top:0">2. Modelo, papel e tamanho</h3><div class="gr"><div style="grid-column:span 2"><label>Modelo da etiqueta</label><select id="e-mod" onchange="ETQ.modelo=this.value;etqSalva();etqPrev()">${Object.entries(ETQ_MODELOS).map(([k,t])=>`<option value="${k}" ${k==ETQ.modelo?'selected':''}>${t}</option>`).join('')}</select></div>
+<div><label>Papel</label><select id="e-pap" onchange="ETQ.papel=this.value;etqSalva();etqPrev()"><option value="rolo" ${ETQ.papel=='rolo'?'selected':''}>Rolo / impressora de etiquetas (1 por página)</option><option value="folha" ${ETQ.papel=='folha'?'selected':''}>Folha A4 (várias por página)</option></select></div>
+<div><label>Tamanho</label><select id="e-tam" onchange="ETQ.tam=this.value;etqSalva();etqTam();etqPrev()">${ETQ_TAMS.map(([w,h])=>`<option value="${w}x${h}" ${ETQ.tam==w+'x'+h?'selected':''}>${w} × ${h} mm</option>`).join('')}<option value="custom" ${ETQ.tam=='custom'?'selected':''}>Personalizado...</option></select></div>
+<div id="e-cus" class="${ETQ.tam=='custom'?'':'hide'}"><label>Largura (mm)</label><input type="number" id="e-w" min="15" max="300" value="${ETQ.w}" oninput="ETQ.w=this.value;etqSalva();etqPrev()"></div><div id="e-cus2" class="${ETQ.tam=='custom'?'':'hide'}"><label>Altura (mm)</label><input type="number" id="e-h" min="10" max="300" value="${ETQ.h}" oninput="ETQ.h=this.value;etqSalva();etqPrev()"></div></div>
+<p class="muted" id="e-info" style="margin:10px 0"></p><div class="err" id="e-av"></div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="btn" onclick="etqImprimir()">${ico('print')} Imprimir etiquetas</button><small class="muted">Na janela de impressão, deixe a escala em 100% e as margens em "Nenhuma" (rolo).</small></div></div></div>
+<div class="card" style="margin-top:20px"><h3 class="noprint" style="margin-top:0">Pré-visualização <small class="muted">(tamanho real)</small></h3><div class="etq-prev"><div id="etq-sheet"></div></div></div><style id="etq-pg"></style>`;
+ etqLista();etqPrev()}
+function etqTam(){const c=ETQ.tam=='custom';$('#e-cus').classList.toggle('hide',!c);$('#e-cus2').classList.toggle('hide',!c)}
+function etqLista(){const q=N(ETQ.q),rows=ITENS.filter(i=>N(i.codigo+' '+i.nome+' '+i.localizacao).includes(q));
+ $('#e-lista').innerHTML=rows.length?rows.map(i=>`<div class="it"><input type="checkbox" ${ETQ.sel[i.id]>0?'checked':''} onchange="etqSel(${i.id},this.checked)"><div><b>${E(i.nome)}</b><br><small class="muted">${E(i.codigo)}${i.localizacao?' · '+E(i.localizacao):''}</small></div><input type="number" min="1" max="500" value="${ETQ.cop[i.id]||1}" title="Cópias" oninput="etqCop(${i.id},this.value)"></div>`).join(''):'<p style="padding:10px">Nenhum item encontrado.</p>'}
+function etqSel(id,on){if(on)ETQ.sel[id]=ETQ.cop[id]||1;else delete ETQ.sel[id];etqPrev()}
+function etqCop(id,v){v=Math.max(1,Math.min(500,parseInt(v)||1));ETQ.cop[id]=v;if(ETQ.sel[id]>0){ETQ.sel[id]=v;etqPrev()}}
+function etqTodos(on){const q=N(ETQ.q);ITENS.filter(i=>N(i.codigo+' '+i.nome+' '+i.localizacao).includes(q)).forEach(i=>{if(on)ETQ.sel[i.id]=ETQ.cop[i.id]||1;else delete ETQ.sel[i.id]});etqLista();etqPrev()}
+function etqCopias(){const v=Math.max(1,Math.min(500,parseInt($('#e-cp').value)||1));ITENS.forEach(i=>{ETQ.cop[i.id]=v;if(ETQ.sel[i.id]>0)ETQ.sel[i.id]=v});etqLista();etqPrev()}
+const ETQ_MAX=2000;
+function etqPrev(){const [W,H]=etqDim(),lista=etqItens(),tot=lista.reduce((a,x)=>a+x.n,0),folha=ETQ.papel=='folha';
+ $('#e-n').textContent=lista.length;$('#e-t').textContent=tot;
+ let info='Etiqueta de '+W+' × '+H+' mm',av='';
+ if(folha){const cols=Math.max(1,Math.floor((194+2)/(W+2))),rows=Math.max(1,Math.floor((281+2)/(H+2)));info+=` · cabem ${cols*rows} por folha A4 (${cols} × ${rows})`+((W>194||H>281)?' — maior que a folha, será cortada':'')}
+ else info+=' · uma etiqueta por página, no tamanho exato do papel';
+ if(lista.length){const b=code128svg(lista[0].it.codigo),pad=Math.max(1,Math.min(W,H)*0.06),mm=(W-2*pad)/b.modulos;if(mm<0.19)av=`⚠ Neste tamanho as barras ficam muito finas (${mm.toFixed(2)} mm) e o leitor pode falhar. Use uma etiqueta maior ou um código mais curto.`}
+ if(tot>ETQ_MAX)av=`Máximo de ${ETQ_MAX} etiquetas por impressão (você escolheu ${tot}).`;
+ $('#e-info').textContent=info;$('#e-av').textContent=av;
+ const sh=$('#etq-sheet');sh.style.cssText=folha?`display:grid;grid-template-columns:repeat(auto-fill,${W}mm);gap:2mm;justify-content:start`:'';
+ $('#etq-pg').textContent=folha?'@page{size:A4;margin:8mm}':`@page{size:${W}mm ${H}mm;margin:0}`;
+ document.body.classList.toggle('etq-folha',folha);document.body.classList.toggle('etq-rolo',!folha);
+ sh.innerHTML=tot&&tot<=ETQ_MAX?lista.map(x=>Array(x.n).fill(etqHtml(x.it,W,H,ETQ.modelo)).join('')).join(''):'<p class="muted" style="padding:10px">Selecione ao menos um item para ver as etiquetas.</p>'}
+function etqImprimir(){if(!etqItens().length)return $('#e-av').textContent='Selecione ao menos um item.';if(etqItens().reduce((a,x)=>a+x.n,0)>ETQ_MAX)return;window.print()}
+function etqItem(id){ETQ.sel={};ETQ.sel[id]=ETQ.cop[id]||1;fecharPopup();go('etq')}
+
 let CFG=null;
 const CAMPOS={atual_minimo:'Quantidade atual e estoque mínimo',localizacao:'Localização do item',ultima_compra:'Última compra (data, quantidade, valor, fornecedor)',consumido:'Consumido desde a última compra',consumo_mensal:'Consumo médio mensal',calculo:'Cálculo da estimativa, passo a passo',sugestao:'Estimativa de compra',valor:'Valor aproximado da compra'};
 async function modelos(){CFG=await api('modelos');modDraw()}
