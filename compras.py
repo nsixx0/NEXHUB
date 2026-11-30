@@ -202,7 +202,7 @@ async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
 async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ME.role=(ME.apps.find(a=>a.id=='compras')||{}).papel||'user';shell();avisoBackup()}
 function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top"><span>NexLog — Controle de compras (Mercado Livre)</span>${TEMA_BTN}</div>
-<div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
+<div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><a href="/" class="logoa" title="Voltar ao Hub" aria-label="Voltar ao Hub"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"></a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
 ${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'},{id:'compras',t:'Compras',ic:'compras'}].concat(adm?[{id:'cfg',t:'Cadastros',ic:'cad'}]:[]).concat([{s:'Ferramentas'},{href:'/compras/api/export.csv',t:'Exportar CSV',ic:'csv'}]).concat(adm?[{href:'/#historico-compras',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go(VIEW)}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
 function go(v){VIEW=v;menuFechar();marcaMenu(v);v=='compras'?load():cfg()}
