@@ -22,7 +22,7 @@ def init(c):
     CREATE INDEX IF NOT EXISTS ix_wms_mov_item ON wms_mov(item_id, data);
     CREATE TABLE IF NOT EXISTS wms_config(chave TEXT PRIMARY KEY, valor TEXT);
     CREATE TABLE IF NOT EXISTS wms_notas(id INTEGER PRIMARY KEY, mov_id INTEGER, nome TEXT, arquivo TEXT, enviado_por TEXT, enviado_em TEXT);""")
-    for tb, col, ddl in (("wms_itens", "categoria", "TEXT DEFAULT ''"), ("wms_itens", "validade_dias", "INTEGER DEFAULT 0"), ("wms_mov", "inv", "INTEGER DEFAULT 0"), ("wms_notas", "tipo", "TEXT DEFAULT 'nf'")):
+    for tb, col, ddl in (("wms_itens", "categoria", "TEXT DEFAULT ''"), ("wms_itens", "validade_dias", "INTEGER DEFAULT 0"), ("wms_itens", "grupo", "TEXT DEFAULT ''"), ("wms_mov", "inv", "INTEGER DEFAULT 0"), ("wms_notas", "tipo", "TEXT DEFAULT 'nf'")):
         if col not in [r[1] for r in c.execute(f"PRAGMA table_info({tb})")]: c.execute(f"ALTER TABLE {tb} ADD COLUMN {col} {ddl}")
     if not c.execute("SELECT 1 FROM wms_setores").fetchone():
         c.executemany("INSERT INTO wms_setores(nome) VALUES(?)", [(s,) for s in SETORES_INICIAIS])
@@ -49,7 +49,7 @@ def vc(x): return str(round(float(x), 4)).replace(".", ",")
 
 # ---------- consultas ----------
 def itens(c, iid=None):
-    sql = """SELECT i.id,i.codigo,i.nome,i.unidade,i.minimo,i.localizacao,i.categoria,i.validade_dias,
+    sql = """SELECT i.id,i.codigo,i.nome,i.unidade,i.minimo,i.localizacao,i.categoria,i.grupo,i.validade_dias,
       COALESCE(SUM(CASE WHEN m.tipo='entrada' THEN m.qtd ELSE -m.qtd END),0) AS saldo,
       COALESCE(SUM(CASE WHEN m.tipo='entrada' THEN m.qtd*m.valor_unit END),0) AS tot_valor,
       COALESCE(SUM(CASE WHEN m.tipo='entrada' THEN m.qtd END),0) AS tot_qtd
@@ -233,6 +233,7 @@ def salvar_item(c, d, i):
     un = (d.get("unidade") or "un").strip() or "un"; mn = num(d.get("minimo"), "Mínimo"); loc = (d.get("localizacao") or "").strip()
     if mn < 0: raise ValueError("Mínimo não pode ser negativo")
     cat = "consumivel" if d.get("categoria") == "consumivel" else ""; vd = 0
+    gr = (d.get("grupo") or "").strip()[:80]
     if cat:  # só itens consumíveis têm prazo de validade
         vd = int(num(d.get("validade_dias"), "Validade (dias)"))
         if vd <= 0: raise ValueError("Informe o prazo de validade, em dias, para itens consumíveis")
@@ -240,8 +241,8 @@ def salvar_item(c, d, i):
     for tentativa in range(3):
         if not cod: cod = proximo_codigo(c)
         try:
-            if i is None: i = c.execute("INSERT INTO wms_itens(codigo,nome,unidade,minimo,localizacao,categoria,validade_dias) VALUES(?,?,?,?,?,?,?)", (cod, nome, un, mn, loc, cat, vd)).lastrowid
-            else: c.execute("UPDATE wms_itens SET codigo=?,nome=?,unidade=?,minimo=?,localizacao=?,categoria=?,validade_dias=? WHERE id=?", (cod, nome, un, mn, loc, cat, vd, i))
+            if i is None: i = c.execute("INSERT INTO wms_itens(codigo,nome,unidade,minimo,localizacao,categoria,validade_dias,grupo) VALUES(?,?,?,?,?,?,?,?)", (cod, nome, un, mn, loc, cat, vd, gr)).lastrowid
+            else: c.execute("UPDATE wms_itens SET codigo=?,nome=?,unidade=?,minimo=?,localizacao=?,categoria=?,validade_dias=?,grupo=? WHERE id=?", (cod, nome, un, mn, loc, cat, vd, gr, i))
             break
         except sqlite3.IntegrityError:
             if auto and i is None and tentativa < 2: cod = ""; continue
@@ -539,7 +540,7 @@ def handle(h, c, m, sub, u, papel):
         if m == "PUT":
             ant = (itens(c, i) or [None])[0]; salvar_item(c, h.body(), i); novo = itens(c, i)[0]
             if ant:
-                nomes = (("codigo", "Código"), ("nome", "Nome"), ("unidade", "Unidade"), ("minimo", "Mínimo"), ("localizacao", "Local"), ("categoria", "Categoria"), ("validade_dias", "Validade (dias)"))
+                nomes = (("codigo", "Código"), ("nome", "Nome"), ("unidade", "Unidade"), ("minimo", "Mínimo"), ("localizacao", "Local"), ("categoria", "Categoria"), ("grupo", "Grupo"), ("validade_dias", "Validade (dias)"))
                 dif = [f"{n}: {ant[k]} → {novo[k]}" for k, n in nomes if str(ant[k]) != str(novo[k])]
                 if dif: h.log(u, "estoque", f"editou o item «{ant['nome']}»", "; ".join(dif))
             return h.send({"ok": 1})
@@ -667,7 +668,7 @@ PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta nam
 const E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase();
 const R=v=>(+v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),Q=v=>(+v||0).toLocaleString('pt-BR',{maximumFractionDigits:3}),D=s=>s?s.split('-').reverse().join('/'):'';
-let ME,ITENS=[],SETORES=[],TIPO='entrada',EDIT=null,ADM=false,MOVS=[],FORN=[],LOCAIS=[],UNIDS=[];
+let ME,ITENS=[],SETORES=[],TIPO='entrada',EDIT=null,ADM=false,MOVS=[],FORN=[],LOCAIS=[],UNIDS=[],GRUPOS=[];
 let PF={de:'',ate:''},EF={so:false,cat:'',loc:'',q:''},HF={item:'',tipo:'',setor:'',de:'',ate:'',q:''},VF={q:'',loc:''};
 const UNID=['un','cx','pç','kg','g','L','ml','m','rolo','pct','par','kit','saco','fardo'];
 async function api(p,m='GET',b){const r=await fetch(API+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
@@ -681,7 +682,7 @@ async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';retu
  $('#app').innerHTML=`<div class="top"><span>NexLog — Controle de estoque</span>${TEMA_BTN}</div><div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><a href="/" class="logoa" title="Voltar ao Hub" aria-label="Voltar ao Hub"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"></a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
 ${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
-async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.setores;FORN=j.fornecedores;LOCAIS=j.locais;UNIDS=[...new Set([...UNID,...ITENS.map(i=>i.unidade)])]}
+async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.setores;FORN=j.fornecedores;LOCAIS=j.locais;UNIDS=[...new Set([...UNID,...ITENS.map(i=>i.unidade)])];GRUPOS=[...new Set(ITENS.map(i=>i.grupo).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"pt"))}
 function selNovo(id,lista,val,ph){const l=[...new Set([...lista,...(val&&!lista.includes(val)?[val]:[])])];return `<select id="${id}" onchange="novoSel('${id}')"><option value="">${ph}</option>${l.map(x=>`<option ${x==val?'selected':''}>${E(x)}</option>`).join('')}<option value="__novo">+ Novo...</option></select><input id="${id}-n" class="hide" placeholder="Digite o novo valor" style="margin-top:6px">`}
 function novoSel(id){const n=$('#'+id).value=='__novo';$('#'+id+'-n').classList.toggle('hide',!n);if(n)$('#'+id+'-n').focus()}
 const vSel=id=>$('#'+id).value=='__novo'?$('#'+id+'-n').value.trim():$('#'+id).value;
@@ -704,10 +705,11 @@ ${j.validade.length?`<div class="card tw"><h3>Validade (vencidos e a vencer em 3
 async function estoque(){await carregar();
 $('#m').innerHTML=hero('Estoque','Saldo, custo médio e valor de cada item',kp('Itens','','','k-n')+kp('Abaixo do mínimo','','','k-b'))+`<div class="card"><div class="fhead"><input class="busca" id="q" placeholder="Buscar item, código ou local..." value="${E(EF.q)}" oninput="EF.q=this.value;tabItens()"><a class="btn o" href="${API}export/itens.csv">Exportar CSV</a>
 ${fpanel(`<div class="gr"><div><label>Categoria</label><select onchange="EF.cat=this.value;tabItens()"><option value="">Todas</option><option value="consumivel" ${EF.cat=='consumivel'?'selected':''}>Consumível</option><option value="outros" ${EF.cat=='outros'?'selected':''}>Outros materiais</option></select></div>
-<div><label>Localização</label><select onchange="EF.loc=this.value;tabItens()"><option value="">Todas</option>${LOCAIS.map(l=>`<option ${l==EF.loc?'selected':''}>${E(l)}</option>`).join('')}</select></div></div><label class="ck" style="margin-top:10px"><input type="checkbox" ${EF.so?'checked':''} onchange="EF.so=this.checked;tabItens()"> só abaixo do mínimo</label>`,`<button class="btn s o" onclick="EF={so:false,cat:'',loc:'',q:''};estoque()">Limpar filtros</button>`)}</div><div class="tw" id="tb"></div></div>`;tabItens()}
-function tabItens(){const q=N(EF.q),rows=ITENS.filter(i=>N(i.codigo+' '+i.nome+' '+i.localizacao).includes(q)&&(!EF.so||i.abaixo)&&(!EF.cat||(EF.cat=='consumivel')==(i.categoria=='consumivel'))&&(!EF.loc||i.localizacao==EF.loc));
-$('#k-n').textContent=rows.length;$('#k-b').textContent=rows.filter(i=>i.abaixo).length;setCnt([EF.so,EF.cat,EF.loc].filter(Boolean).length);
-$('#tb').innerHTML=rows.length?`<table><tr><th>Código</th><th>Item</th><th>Local</th><th class="num">Saldo</th><th class="num">Mínimo</th><th class="num">Custo médio</th><th class="num">Valor</th><th></th></tr>${rows.map(i=>`<tr class="clk" onclick="itemPopup(${i.id})"><td>${E(i.codigo)}</td><td>${E(i.nome)}${i.categoria=='consumivel'?' <span class="tag an">Consumível</span>':''}</td><td>${E(i.localizacao)}</td><td class="num"><b>${Q(i.saldo)}</b> ${E(i.unidade)}</td><td class="num">${Q(i.minimo)}</td><td class="num">${R(i.custo)}</td><td class="num">${R(i.valor_estoque)}</td><td><span class="tag ${i.abaixo?'r':'ok'}">${i.abaixo?'Abaixo do mínimo':'OK'}</span></td></tr>`).join('')}</table>`:'<p>Nenhum item encontrado.</p>'}
+<div><label>Grupo</label><select onchange="EF.grupo=this.value;tabItens()"><option value="">Todos</option>${GRUPOS.map(g=>`<option ${g==EF.grupo?'selected':''}>${E(g)}</option>`).join('')}</select></div>
+<div><label>Localização</label><select onchange="EF.loc=this.value;tabItens()"><option value="">Todas</option>${LOCAIS.map(l=>`<option ${l==EF.loc?'selected':''}>${E(l)}</option>`).join('')}</select></div></div><label class="ck" style="margin-top:10px"><input type="checkbox" ${EF.so?'checked':''} onchange="EF.so=this.checked;tabItens()"> só abaixo do mínimo</label>`,`<button class="btn s o" onclick="EF={so:false,cat:'',loc:'',grupo:'',q:''};estoque()">Limpar filtros</button>`)}</div><div class="tw" id="tb"></div></div>`;tabItens()}
+function tabItens(){const q=N(EF.q),rows=ITENS.filter(i=>N(i.codigo+' '+i.nome+' '+i.localizacao).includes(q)&&(!EF.so||i.abaixo)&&(!EF.cat||(EF.cat=='consumivel')==(i.categoria=='consumivel'))&&(!EF.grupo||i.grupo==EF.grupo)&&(!EF.loc||i.localizacao==EF.loc));
+$('#k-n').textContent=rows.length;$('#k-b').textContent=rows.filter(i=>i.abaixo).length;setCnt([EF.so,EF.cat,EF.grupo,EF.loc].filter(Boolean).length);
+$('#tb').innerHTML=rows.length?`<table><tr><th>Código</th><th>Item</th><th>Local</th><th class="num">Saldo</th><th class="num">Mínimo</th><th class="num">Custo médio</th><th class="num">Valor</th><th></th></tr>${rows.map(i=>`<tr class="clk" onclick="itemPopup(${i.id})"><td>${E(i.codigo)}</td><td>${E(i.nome)}${i.categoria=='consumivel'?' <span class="tag an">Consumível</span>':''}${i.grupo?'<br><small class="muted">'+E(i.grupo)+'</small>':''}</td><td>${E(i.localizacao)}</td><td class="num"><b>${Q(i.saldo)}</b> ${E(i.unidade)}</td><td class="num">${Q(i.minimo)}</td><td class="num">${R(i.custo)}</td><td class="num">${R(i.valor_estoque)}</td><td><span class="tag ${i.abaixo?'r':'ok'}">${i.abaixo?'Abaixo do mínimo':'OK'}</span></td></tr>`).join('')}</table>`:'<p>Nenhum item encontrado.</p>'}
 /* ---------- Popup do item / lançamento ---------- */
 const kv=(t,v)=>`<div>${t}<b>${v}</b></div>`;
 async function itemPopup(id,movId){try{const j=await api('item/'+id+'/resumo'),i=j.item,m=movId?MOVS.find(x=>x.id==movId):null,u=E(i.unidade);
@@ -870,14 +872,14 @@ async function logoDel(){await api('modelos/logo','DELETE');CFG.pdf.logo='';modD
 async function modSalvar(){try{await api('modelos','PUT',{pdf:CFG.pdf,csv_mov:CFG.csv_mov,csv_itens:CFG.csv_itens});await modelos();$('#fo').textContent='Modelos salvos.'}catch(e){$('#fe').textContent=e.message}}
 /* ---------- Cadastros ---------- */
 function catChg(){$('#c-vd-w').classList.toggle('hide',$('#c-cat').value!='consumivel')}
-async function cad(){await carregar();const r=EDIT?ITENS.find(i=>i.id==EDIT):{codigo:'',nome:'',unidade:'un',minimo:0,localizacao:'',categoria:'',validade_dias:0};if(!EDIT)r.codigo=(await api('proximo-codigo')).codigo;
+async function cad(){await carregar();const r=EDIT?ITENS.find(i=>i.id==EDIT):{codigo:'',nome:'',unidade:'un',minimo:0,localizacao:'',categoria:'',grupo:'',validade_dias:0};if(!EDIT)r.codigo=(await api('proximo-codigo')).codigo;
 $('#m').innerHTML=hero('Cadastros','Itens do almoxarifado'+(ADM?' e setores':''))+`<div class="card"><h3>${EDIT?'Editar item':'Novo item'}</h3><div class="gr"><div><label>Código / código de barras</label><input id="c-cod" value="${E(r.codigo)}">${EDIT?'':'<small>Gerado automaticamente. Apague e digite o código do fabricante, se preferir (vazio = automático).</small>'}</div><div style="grid-column:span 2"><label>Nome</label><input id="c-nome" value="${E(r.nome)}"></div>
 <div><label>Unidade</label>${selNovo('c-un',UNIDS,r.unidade,'Selecione...')}</div><div><label>Estoque mínimo</label><input type="number" step="any" min="0" id="c-min" value="${E(r.minimo)}"></div><div><label>Localização</label>${selNovo('c-loc',LOCAIS,r.localizacao,'Sem localização')}</div>
-<div><label>Categoria</label><select id="c-cat" onchange="catChg()"><option value="">Material / outros (sem validade)</option><option value="consumivel" ${r.categoria=='consumivel'?'selected':''}>Consumível (tem validade)</option></select></div><div id="c-vd-w" class="${r.categoria=='consumivel'?'':'hide'}"><label>Validade (dias)</label><input type="number" min="1" step="1" id="c-vd" value="${r.validade_dias||''}" placeholder="Ex.: 180"><small class="muted">Usado para calcular a data de validade de cada entrada.</small></div></div>
+<div><label>Grupo</label>${selNovo('c-grupo',GRUPOS,r.grupo,'Sem grupo')}</div><div><label>Categoria</label><select id="c-cat" onchange="catChg()"><option value="">Material / outros (sem validade)</option><option value="consumivel" ${r.categoria=='consumivel'?'selected':''}>Consumível (tem validade)</option></select></div><div id="c-vd-w" class="${r.categoria=='consumivel'?'':'hide'}"><label>Validade (dias)</label><input type="number" min="1" step="1" id="c-vd" value="${r.validade_dias||''}" placeholder="Ex.: 180"><small class="muted">Usado para calcular a data de validade de cada entrada.</small></div></div>
 <div class="err" id="fe"></div><button class="btn" onclick="salvarItem()">Salvar</button> ${EDIT?'<button class="btn o" onclick="EDIT=null;cad()">Cancelar</button>':''}</div>
-<div class="card tw"><table><tr><th>Código</th><th>Nome</th><th>Un.</th><th>Categoria</th><th class="num">Mínimo</th><th>Local</th><th></th></tr>${ITENS.map(i=>`<tr><td>${E(i.codigo)}</td><td>${E(i.nome)}</td><td>${E(i.unidade)}</td><td>${i.categoria=='consumivel'?'Consumível · '+i.validade_dias+' d':'Outros'}</td><td class="num">${Q(i.minimo)}</td><td>${E(i.localizacao)}</td><td class="num" style="white-space:nowrap"><button class="btn s o" onclick="EDIT=${i.id};cad();scrollTo(0,0)">Editar</button> ${ADM?`<button class="btn s o" onclick="delItem(${i.id})">Excluir</button>`:''}</td></tr>`).join('')}</table></div>
+<div class="card tw"><table><tr><th>Código</th><th>Nome</th><th>Un.</th><th>Grupo</th><th>Categoria</th><th class="num">Mínimo</th><th>Local</th><th></th></tr>${ITENS.map(i=>`<tr><td>${E(i.codigo)}</td><td>${E(i.nome)}</td><td>${E(i.unidade)}</td><td>${E(i.grupo)}</td><td>${i.categoria=='consumivel'?'Consumível · '+i.validade_dias+' d':'Outros'}</td><td class="num">${Q(i.minimo)}</td><td>${E(i.localizacao)}</td><td class="num" style="white-space:nowrap"><button class="btn s o" onclick="EDIT=${i.id};cad();scrollTo(0,0)">Editar</button> ${ADM?`<button class="btn s o" onclick="delItem(${i.id})">Excluir</button>`:''}</td></tr>`).join('')}</table></div>
 ${ADM?`<div class="card"><h3>Setores</h3><div class="bar"><input id="c-set" placeholder="Novo setor" onkeydown="if(event.key=='Enter')addSet()"><button class="btn" onclick="addSet()">Adicionar</button></div>${SETORES.map(s=>`<div style="padding:6px 0;border-bottom:1px solid var(--l)">${E(s)} <button class="btn s o" style="float:right" onclick="delSet('${encodeURIComponent(s)}')">Excluir</button></div>`).join('')}</div>`:''}`}
-async function salvarItem(){try{await api('itens'+(EDIT?'/'+EDIT:''),EDIT?'PUT':'POST',{codigo:$('#c-cod').value,nome:$('#c-nome').value,unidade:vSel('c-un')||'un',minimo:$('#c-min').value,localizacao:vSel('c-loc'),categoria:$('#c-cat').value,validade_dias:$('#c-vd').value});EDIT=null;cad()}catch(e){$('#fe').textContent=e.message}}
+async function salvarItem(){try{await api('itens'+(EDIT?'/'+EDIT:''),EDIT?'PUT':'POST',{codigo:$('#c-cod').value,nome:$('#c-nome').value,unidade:vSel('c-un')||'un',minimo:$('#c-min').value,localizacao:vSel('c-loc'),categoria:$('#c-cat').value,grupo:vSel('c-grupo'),validade_dias:$('#c-vd').value});EDIT=null;cad()}catch(e){$('#fe').textContent=e.message}}
 async function delItem(i){if(confirm('Excluir este item?')){try{await api('itens/'+i,'DELETE');cad()}catch(e){alert(e.message)}}}
 async function addSet(){try{await api('setores','POST',{nome:$('#c-set').value});cad()}catch(e){alert(e.message)}}
 async function delSet(n){if(confirm('Excluir o setor?')){try{await api('setores/'+n,'DELETE');cad()}catch(e){alert(e.message)}}}
