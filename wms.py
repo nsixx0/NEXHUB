@@ -626,6 +626,29 @@ def handle(h, c, m, sub, u, papel):
             return h.send(pdf_reposicao(lista, meses, cfg, logo), ctype="application/pdf",
                           extra={"Content-Disposition": f"inline; filename=reposicao_{date.today().isoformat()}.pdf"})
         return h.send({"itens": lista, "meses": meses})
+    if sub == "/api/backup":
+        if not adm: return h.send({"erro": "Somente o administrador gerencia backups"}, 403)
+        pasta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup")
+        if m == "GET":
+            arq = []
+            if os.path.isdir(pasta):
+                for n in os.listdir(pasta):
+                    p = os.path.join(pasta, n)
+                    if os.path.isfile(p): arq.append({"nome": n, "tamanho": os.path.getsize(p), "quando": os.path.getmtime(p)})
+            arq.sort(key=lambda a: -a["quando"])
+            import time as _t
+            for a in arq: a["quando"] = _t.strftime("%d/%m/%Y %H:%M", _t.localtime(a["quando"]))
+            return h.send({"arquivos": arq[:30], "pasta": pasta})
+        if m == "POST":
+            import time as _t, shutil as _sh
+            os.makedirs(pasta, exist_ok=True)
+            nome = "nexlog-manual-" + _t.strftime("%Y%m%d-%H%M%S") + ".db"; dest = os.path.join(pasta, nome)
+            try:
+                c.commit(); d2 = sqlite3.connect(dest); c.backup(d2); d2.close()
+            except AttributeError:
+                _sh.copy2(c.execute("PRAGMA database_list").fetchone()[2], dest)
+            h.log(u, "estoque", "fez um backup manual do banco", nome)
+            return h.send({"ok": 1, "arquivo": nome, "tamanho": os.path.getsize(dest)})
     if sub == "/api/modelos/logo":
         if m == "GET":
             f = cfg_get(c, "pdf")["logo"]
@@ -680,13 +703,13 @@ const setCnt=n=>{const b=$('#fcnt');if(b)b.textContent=n||''};
 const NAV=[['painel','Painel','painel'],['estoque','Estoque','estoque'],['mov','Movimentar','mov'],['hist','Histórico','hist'],['inv','Inventário','inv'],['repo','Reposição','repo'],['etq','Etiquetas','etq'],['cad','Cadastros','cad']];
 async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ADM=(ME.apps.find(a=>a.id=='estoque')||{}).papel=='admin';
  $('#app').innerHTML=`<div class="top"><span>NexLog — Controle de estoque</span>${TEMA_BTN}</div><div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><a href="/" class="logoa" title="Voltar ao Hub" aria-label="Voltar ao Hub"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"></a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
-${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
+${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{id:'backup',t:'Backup',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
 async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.setores;FORN=j.fornecedores;LOCAIS=j.locais;UNIDS=[...new Set([...UNID,...ITENS.map(i=>i.unidade)])];GRUPOS=[...new Set(ITENS.map(i=>i.grupo).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"pt"))}
 function selNovo(id,lista,val,ph){const l=[...new Set([...lista,...(val&&!lista.includes(val)?[val]:[])])];return `<select id="${id}" onchange="novoSel('${id}')"><option value="">${ph}</option>${l.map(x=>`<option ${x==val?'selected':''}>${E(x)}</option>`).join('')}<option value="__novo">+ Novo...</option></select><input id="${id}-n" class="hide" placeholder="Digite o novo valor" style="margin-top:6px">`}
 function novoSel(id){const n=$('#'+id).value=='__novo';$('#'+id+'-n').classList.toggle('hide',!n);if(n)$('#'+id+'-n').focus()}
 const vSel=id=>$('#'+id).value=='__novo'?$('#'+id+'-n').value.trim():$('#'+id).value;
-function go(v){menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
+function go(v){menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos,backup})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
 const bars=(a,lab,fmt,key,cls='')=>{const mx=Math.max(...a.map(x=>x[key]||0),1);return a.length?a.map(x=>`<div class="br"><span title="${E(x[lab])}">${E(x[lab]||'—')}</span><div class="bb ${cls}"><i style="width:${(x[key]||0)/mx*100}%"></i></div><b>${fmt(x)}</b></div>`).join(''):'<p class="muted">Sem dados no período.</p>'};
 const rapidos=(fn)=>`<div class="rap"><button class="btn s o" onclick="${fn}(0)">Este mês</button><button class="btn s o" onclick="${fn}(-1)">Mês passado</button><button class="btn s o" onclick="${fn}(30)">Últimos 30 dias</button><button class="btn s o" onclick="${fn}(null)">Todo o período</button></div>`;
 const rangeRap=off=>{if(off===null)return ['',''];if(off===30){const h=new Date(),a=new Date(h.getFullYear(),h.getMonth(),h.getDate()-30);return [isoData(a),isoData(h)]}return periodoMes(off)};
@@ -844,6 +867,12 @@ function etqItem(id){ETQ.sel={};ETQ.sel[id]=ETQ.cop[id]||1;fecharPopup();go('etq
 
 let CFG=null;
 const CAMPOS={atual_minimo:'Quantidade atual e estoque mínimo',localizacao:'Localização do item',ultima_compra:'Última compra (data, quantidade, valor, fornecedor)',consumido:'Consumido desde a última compra',consumo_mensal:'Consumo médio mensal',calculo:'Cálculo da estimativa, passo a passo',sugestao:'Estimativa de compra',valor:'Valor aproximado da compra'};
+async function backup(){bkDraw(await api('backup'))}
+function bkDraw(j){const kb=n=>(n/1024).toFixed(0)+' KB';
+$('#m').innerHTML=hero('Backup','Copie o banco de dados agora, antes de mudanças grandes')+
+`<div class="card"><button class="btn" id="bkb" onclick="bkFazer()">Fazer backup agora</button><div class="err" id="fe"></div><div class="okm" id="fo"></div><small class="muted">A cópia fica na pasta <b>backup</b> do servidor, com a data e a hora no nome.</small></div>
+<div class="card"><h3>Últimos backups</h3>${j.arquivos.length?'<table><thead><tr><th>Arquivo</th><th>Data</th><th class="num">Tamanho</th></tr></thead><tbody>'+j.arquivos.map(a=>`<tr><td>${E(a.nome)}</td><td>${a.quando}</td><td class="num">${kb(a.tamanho)}</td></tr>`).join('')+'</tbody></table>':'<p class="muted">Nenhum backup encontrado na pasta.</p>'}</div>`}
+async function bkFazer(){$('#fe').textContent='';$('#fo').textContent='';$('#bkb').disabled=true;try{const r=await api('backup','POST');const j=await api('backup');bkDraw(j);$('#fo').textContent='Backup criado: '+r.arquivo}catch(e){$('#fe').textContent=e.message;$('#bkb').disabled=false}}
 async function modelos(){CFG=await api('modelos');modDraw()}
 function modCols(k){return CFG[k].cols.map((c,i)=>`<div style="display:flex;gap:8px;align-items:center;margin:5px 0"><input type="checkbox" ${c.ativo?'checked':''} onchange="CFG.${k}.cols[${i}].ativo=this.checked" style="width:auto"><input value="${E(c.titulo)}" oninput="CFG.${k}.cols[${i}].titulo=this.value"><button class="btn s o" onclick="modMove('${k}',${i},-1)">↑</button><button class="btn s o" onclick="modMove('${k}',${i},1)">↓</button></div>`).join('')}
 function modMove(k,i,d){const a=CFG[k].cols,j=i+d;if(j<0||j>=a.length)return;[a[i],a[j]]=[a[j],a[i]];modDraw()}
