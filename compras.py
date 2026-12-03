@@ -17,6 +17,10 @@ def init(c):
     CREATE TABLE IF NOT EXISTS cmp_setores(id INTEGER PRIMARY KEY, nome TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS cmp_formas(id INTEGER PRIMARY KEY, nome TEXT UNIQUE, tipo TEXT DEFAULT 'comum');
     CREATE TABLE IF NOT EXISTS cmp_notas(id INTEGER PRIMARY KEY, compra_id INTEGER, nome TEXT, arquivo TEXT, enviado_por TEXT, enviado_em TEXT);""")
+    # pagamento dividido: 2ª forma e o valor pago nela (valor = total da compra; 1ª forma = valor - valor2)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(cmp_compras)")]
+    for col, ddl in (("forma2", "TEXT DEFAULT ''"), ("valor2", "REAL DEFAULT 0")):
+        if col not in cols: c.execute(f"ALTER TABLE cmp_compras ADD COLUMN {col} {ddl}")
     os.makedirs(ANEXOS, exist_ok=True)
     migrar(c)
     if not c.execute("SELECT 1 FROM cmp_formas").fetchone():
@@ -61,44 +65,58 @@ def migrar(c):
 
 
 def saldo(c):
-    # devolução de compra com boleto CONCLUÍDO entra no saldo MP automaticamente; compra paga com saldo MP sai dele
-    cred = c.execute("SELECT COALESCE(SUM(devolucao),0) FROM cmp_compras WHERE status='Concluído' AND forma IN (SELECT nome FROM cmp_formas WHERE tipo='boleto')").fetchone()[0]
-    deb = c.execute("SELECT COALESCE(SUM(valor),0) FROM cmp_compras WHERE forma IN (SELECT nome FROM cmp_formas WHERE tipo='saldo')").fetchone()[0]
+    # devolução de compra com boleto CONCLUÍDO entra no saldo MP automaticamente; a parte paga com saldo MP sai dele
+    cred = c.execute("SELECT COALESCE(SUM(devolucao),0) FROM cmp_compras WHERE status='Concluído' AND (forma IN (SELECT nome FROM cmp_formas WHERE tipo='boleto') OR forma2 IN (SELECT nome FROM cmp_formas WHERE tipo='boleto'))").fetchone()[0]
+    deb = c.execute("SELECT COALESCE(SUM(CASE WHEN forma IN (SELECT nome FROM cmp_formas WHERE tipo='saldo') THEN valor-valor2 ELSE 0 END "
+                    "+ CASE WHEN forma2 IN (SELECT nome FROM cmp_formas WHERE tipo='saldo') THEN valor2 ELSE 0 END),0) FROM cmp_compras").fetchone()[0]
     return round(cred - deb, 2)
 
 
 CAMPOS = (("data", "Data"), ("produto", "Produto"), ("qtd", "Qtd"), ("valor", "Valor"), ("forma", "Forma"), ("status", "Situação"),
-          ("setor", "Setor"), ("devolucao", "Devolução"), ("obs", "Obs."), ("nf", "NF"))
+          ("setor", "Setor"), ("devolucao", "Devolução"), ("obs", "Obs."), ("nf", "NF"), ("forma2", "2ª forma"), ("valor2", "Valor 2ª forma"))
 
 
 def _f(x):
     return ("%g" % x) if isinstance(x, float) else str(x if x is not None else "")
 
 
+def bolval(tp, f1, f2, valor, valor2):
+    """Quanto da compra foi pago em formas do tipo boleto (limite da devolução)."""
+    return round((valor - valor2 if tp.get(f1) == "boleto" else 0) + (valor2 if tp.get(f2) == "boleto" else 0), 2)
+
+
 def salvar(c, d, i, u, h=None):
     """Valida TUDO que vem do navegador (formas, setores e situação só aceitam valores cadastrados)."""
     f = seguranca.texto(d, "forma", 80, True, "a forma de pagamento")
-    tp = c.execute("SELECT tipo FROM cmp_formas WHERE nome=?", (f,)).fetchone()
-    if not tp: raise ValueError("Forma de pagamento inválida")
-    bol = tp[0] == "boleto"
+    tp = {r[0]: r[1] for r in c.execute("SELECT nome,tipo FROM cmp_formas")}
+    if f not in tp: raise ValueError("Forma de pagamento inválida")
+    valor = seguranca.numero(d, "valor", "Valor")
+    f2 = seguranca.texto(d, "forma2", 80); v2 = 0.0
+    if f2:
+        if f2 not in tp: raise ValueError("2ª forma de pagamento inválida")
+        if f2 == f: raise ValueError("As duas formas de pagamento devem ser diferentes")
+        v2 = seguranca.numero(d, "valor2", "Valor da 2ª forma")
+        if not 0 < v2 < valor: raise ValueError("O valor da 2ª forma deve ser maior que zero e menor que o valor total")
+    bol = tp[f] == "boleto" or tp.get(f2) == "boleto"
+    bv = bolval(tp, f, f2, valor, v2)
     status = seguranca.texto(d, "status", 20) if bol else ""
     if bol and status not in ("Em análise", "Concluído"): raise ValueError("Situação do boleto inválida")
     setor = seguranca.texto(d, "setor", 80)
     if setor and not c.execute("SELECT 1 FROM cmp_setores WHERE nome=?", (setor,)).fetchone(): raise ValueError("Setor inválido")
     v = (seguranca.data_iso(d.get("data")), seguranca.texto(d, "produto", 200, True, "o produto"), seguranca.numero(d, "qtd", "Quantidade", 0, 1e7),
-         seguranca.numero(d, "valor", "Valor"), f, status, setor, seguranca.numero(d, "devolucao", "Devolução") if bol else 0,
-         seguranca.texto(d, "obs", 1000), seguranca.texto(d, "nf", 60))
-    if v[7] > v[3] + 0.001: raise ValueError("A devolução não pode ser maior que o valor da compra")
+         valor, f, status, setor, seguranca.numero(d, "devolucao", "Devolução") if bol else 0,
+         seguranca.texto(d, "obs", 1000), seguranca.texto(d, "nf", 60), f2, v2)
+    if v[7] > bv + 0.001: raise ValueError("A devolução não pode ser maior que o valor pago no boleto")
     if i is None:
-        i = c.execute("INSERT INTO cmp_compras(data,produto,qtd,valor,forma,status,setor,devolucao,obs,nf,criado_por,criado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))",
+        i = c.execute("INSERT INTO cmp_compras(data,produto,qtd,valor,forma,status,setor,devolucao,obs,nf,forma2,valor2,criado_por,criado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))",
                       v + (u["nome"],)).lastrowid
         c.commit()
-        if h: h.log(u, "compras", f"lançou a compra #{i}: {v[1]}", f"{v[0]} · {_f(v[3])} · {v[4]}" + (f" · setor {v[6]}" if v[6] else ""))
+        if h: h.log(u, "compras", f"lançou a compra #{i}: {v[1]}", f"{v[0]} · {_f(v[3])} · {v[4]}" + (f" + {v[10]} {_f(v[11])}" if v[10] else "") + (f" · setor {v[6]}" if v[6] else ""))
     else:
         old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
         if not old: raise ValueError("Compra não encontrada")
         dif = [f"{nome}: {_f(old[k])} → {_f(v[n])}" for n, (k, nome) in enumerate(CAMPOS) if _f(old[k]) != _f(v[n])]
-        c.execute("UPDATE cmp_compras SET data=?,produto=?,qtd=?,valor=?,forma=?,status=?,setor=?,devolucao=?,obs=?,nf=? WHERE id=?", v + (i,))
+        c.execute("UPDATE cmp_compras SET data=?,produto=?,qtd=?,valor=?,forma=?,status=?,setor=?,devolucao=?,obs=?,nf=?,forma2=?,valor2=? WHERE id=?", v + (i,))
         c.commit()
         if h and dif: h.log(u, "compras", f"editou a compra #{i}: {old['produto']}", "; ".join(dif))
     return i
@@ -126,7 +144,7 @@ def handle(h, c, m, sub, u, papel):
         if m == "DELETE":
             if not adm: return h.send({"erro": "Somente o administrador exclui"}, 403)
             old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
-            if old: h.log(u, "compras", f"excluiu a compra #{i}: {old['produto']}", f"{old['data']} · {_f(old['valor'])} · {old['forma']} · setor {old['setor']} · lançada por {old['criado_por']}")
+            if old: h.log(u, "compras", f"excluiu a compra #{i}: {old['produto']}", f"{old['data']} · {_f(old['valor'])} · {old['forma']}" + (f" + {old['forma2']} {_f(old['valor2'])}" if old['forma2'] else "") + f" · setor {old['setor']} · lançada por {old['criado_por']}")
             for n in c.execute("SELECT arquivo FROM cmp_notas WHERE compra_id=?", (i,)).fetchall():
                 try: os.remove(os.path.join(ANEXOS, n[0]))
                 except OSError: pass
@@ -169,24 +187,26 @@ def handle(h, c, m, sub, u, papel):
             c.commit(); h.log(u, "compras", f"cadastrou {'o setor' if tb == 'cmp_setores' else 'a forma de pagamento'} «{nome}»"); return h.send({"ok": 1})
         if m == "DELETE":
             nome = unquote(sub.split("/")[-1]); col = "setor" if tb == "cmp_setores" else "forma"
-            if c.execute(f"SELECT 1 FROM cmp_compras WHERE {col}=?", (nome,)).fetchone(): return h.send({"erro": "Está em uso por compras já lançadas; não é possível excluir"}, 400)
+            q = f"SELECT 1 FROM cmp_compras WHERE {col}=?" + (" OR forma2=?" if col == "forma" else "")
+            if c.execute(q, (nome,) * (2 if col == "forma" else 1)).fetchone(): return h.send({"erro": "Está em uso por compras já lançadas; não é possível excluir"}, 400)
             c.execute(f"DELETE FROM {tb} WHERE nome=?", (nome,)); c.commit()
             h.log(u, "compras", f"excluiu {'o setor' if tb == 'cmp_setores' else 'a forma de pagamento'} «{nome}»"); return h.send({"ok": 1})
     if sub.startswith("/api/devolver/") and m == "POST":
         cid = int(sub.split("/")[-1])
-        r = c.execute("SELECT c.valor, f.tipo FROM cmp_compras c LEFT JOIN cmp_formas f ON f.nome=c.forma WHERE c.id=?", (cid,)).fetchone()
+        r = c.execute("SELECT valor,valor2,forma,forma2 FROM cmp_compras WHERE id=?", (cid,)).fetchone()
         if not r: return h.send({"erro": "Compra não encontrada"}, 404)
-        if r["tipo"] != "boleto": return h.send({"erro": "A devolução rápida vale para compras pagas com boleto"}, 400)
+        bv = bolval({x[0]: x[1] for x in c.execute("SELECT nome,tipo FROM cmp_formas")}, r["forma"], r["forma2"], r["valor"], r["valor2"])
+        if not bv: return h.send({"erro": "A devolução rápida vale para compras pagas com boleto"}, 400)
         desf = bool(h.body().get("desfazer"))
-        c.execute("UPDATE cmp_compras SET devolucao=? WHERE id=?", (0 if desf else r["valor"], cid))
-        c.commit(); h.log(u, "compras", f"{'desfez a devolução' if desf else 'devolveu o valor total'} da compra #{cid}", _f(r["valor"])); return h.send({"ok": 1})
+        c.execute("UPDATE cmp_compras SET devolucao=? WHERE id=?", (0 if desf else bv, cid))
+        c.commit(); h.log(u, "compras", f"{'desfez a devolução' if desf else 'devolveu o valor do boleto'} da compra #{cid}", _f(bv)); return h.send({"ok": 1})
     if sub == "/api/export.csv":
         o = io.StringIO(); w = csv.writer(o, delimiter=";")
-        w.writerow(["Data", "Produto", "Qtd", "Valor", "Forma", "Status boleto", "Setor", "NF", "Devolução", "Obs", "Lançado por"])
+        w.writerow(["Data", "Produto", "Qtd", "Valor", "Forma", "Forma 2", "Valor 2ª forma", "Status boleto", "Setor", "NF", "Devolução", "Obs", "Lançado por"])
         for r in c.execute("SELECT * FROM cmp_compras ORDER BY data"):
-            w.writerow([r["data"], r["produto"], r["qtd"], str(r["valor"]).replace(".", ","), r["forma"], r["status"], r["setor"], r["nf"],
+            w.writerow([r["data"], r["produto"], r["qtd"], str(r["valor"]).replace(".", ","), r["forma"], r["forma2"], str(r["valor2"]).replace(".", ","), r["status"], r["setor"], r["nf"],
                         str(r["devolucao"]).replace(".", ","), r["obs"], r["criado_por"]])
-        return h.send(("\ufeff" + o.getvalue()).encode(), ctype="text/csv", extra={"Content-Disposition": "attachment; filename=compras.csv"})
+        return h.send(("﻿" + o.getvalue()).encode(), ctype="text/csv", extra={"Content-Disposition": "attachment; filename=compras.csv"})
     return h.send({"erro": "Não encontrado"}, 404)
 
 
@@ -196,7 +216,7 @@ PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta nam
         'main{padding:20px 2vw}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
         'table.fx th{position:sticky;top:0;z-index:2}.ac{display:flex;flex-wrap:wrap;gap:4px}.ac .btn{padding:4px 9px;font-size:12px;text-align:center;flex:1 1 auto}.hero{padding:26px 40px}'
         '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),$=s=>document.querySelector(s),R=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
-let FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
+let FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,SPL=false,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
 async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){location='/';throw new Error('Sessão expirada')}
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
@@ -222,26 +242,35 @@ function limpaF(){F={q:'',de:'',ate:'',setor:'',forma:''};drawCompras()}
 function ordenar(k){ORD=ORD.k==k?{k,d:-ORD.d}:{k,d:1};tabela()}
 const seta=k=>ORD.k==k?(ORD.d>0?' ▲':' ▼'):'';
 function tabela(){const q=N(F.q.trim());
-let rows=DATA.filter(r=>N(r.produto+' '+r.obs+' '+r.nf).includes(q)&&(!F.setor||r.setor==F.setor)&&(!F.forma||r.forma==F.forma)&&(!F.de||r.data>=F.de)&&(!F.ate||r.data<=F.ate));
+let rows=DATA.filter(r=>N(r.produto+' '+r.obs+' '+r.nf).includes(q)&&(!F.setor||r.setor==F.setor)&&(!F.forma||r.forma==F.forma||r.forma2==F.forma)&&(!F.de||r.data>=F.de)&&(!F.ate||r.data<=F.ate));
 const k=ORD.k,num=k=='qtd'||k=='valor';rows.sort((a,b)=>{const x=num?a[k]:N(a[k]),y=num?b[k]:N(b[k]);return (x<y?-1:x>y?1:b.id-a.id)*ORD.d});
-const tot=rows.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=rows.filter(r=>r.status=='Em análise').reduce((s,r)=>s+r.valor,0),nf=['de','ate','setor','forma'].filter(x=>F[x]).length;
+const tot=rows.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=rows.filter(r=>r.status=='Em análise').reduce((s,r)=>s+bolVal(r),0),nf=['de','ate','setor','forma'].filter(x=>F[x]).length;
 $('#k-tot').textContent=R(tot);$('#k-pend').textContent=R(pend);$('#k-sub').textContent=(nf||F.q)?'(somente o que está filtrado)':'';$('#fcnt').textContent=nf||'';
 const th=(k,t,w)=>`<th class="ord" style="width:${w}%" onclick="ordenar('${k}')">${t}${seta(k)}</th>`;
-$('#tb').innerHTML='<table class="fx">'+'<tr>'+th('data','Data',7)+th('produto','Produto',18)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',11)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:21%"></th></tr>'+rows.map(r=>`<tr><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
-<td>${E(r.forma)}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${E(r.status)}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
+$('#tb').innerHTML='<table class="fx">'+'<tr>'+th('data','Data',7)+th('produto','Produto',15)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',14)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:21%"></th></tr>'+rows.map(r=>`<tr><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
+<td>${pagTxt(r)}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${E(r.status)}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
 <td><div class="ac">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>')}
 function abrirForm(id,dup){let r=DATA.find(x=>x.id==id);const hoje=isoData(new Date());
  if(r&&dup){r={...r,data:hoje,status:'Em análise',devolucao:0,nf:''};EDIT=null}else if(r){EDIT=id}else{r={data:hoje,forma:'Boleto',status:'Em análise',qtd:1};EDIT=null}
 $('#fm').innerHTML=`<div class="card"><h3>${EDIT?'Editar':dup?'Duplicar':'Nova'} compra</h3><div class="gr"><div><label>Data</label><input type="date" id="f-data" value="${E(r.data)}"></div><div style="grid-column:span 2"><label>Produto</label><input id="f-produto" value="${E(r.produto)}"></div>
-<div><label>Quantidade</label><input type="number" step="any" id="f-qtd" value="${E(r.qtd)}"></div><div><label>Valor (R$)</label><input type="number" step="0.01" id="f-valor" value="${E(r.valor||'')}"></div>
+<div><label>Quantidade</label><input type="number" step="any" id="f-qtd" value="${E(r.qtd)}"></div><div><label>Valor total (R$)</label><input type="number" step="0.01" id="f-valor" oninput="split(2)" value="${E(r.valor||'')}"></div>
 <div><label>Forma de pagamento</label><select id="f-forma" onchange="bol()">${FORMAS.map(f=>`<option ${f.nome==r.forma?'selected':''}>${E(f.nome)}</option>`).join('')}</select></div>
+<div id="d-v1" class="hide"><label>Valor nesta forma (R$)</label><input type="number" step="0.01" id="f-valor1" oninput="split(1)" value="${r.forma2?(r.valor-r.valor2).toFixed(2):''}"></div>
+<div id="d-f2" class="hide"><label>2ª forma de pagamento</label><select id="f-forma2" onchange="bol()">${FORMAS.map(f=>`<option ${f.nome==r.forma2?'selected':''}>${E(f.nome)}</option>`).join('')}</select></div>
+<div id="d-v2" class="hide"><label>Valor na 2ª forma (R$)</label><input type="number" step="0.01" id="f-valor2" oninput="split(2)" value="${E(r.valor2||'')}"></div>
+<div style="align-self:end"><button type="button" class="btn s o" id="f-div" onclick="dividir()"></button></div><div class="err hide" id="d-w" style="grid-column:span 2"></div>
 <div class="b"><label>Situação do boleto</label><select id="f-status"><option ${r.status=='Em análise'?'selected':''}>Em análise</option><option ${r.status=='Concluído'?'selected':''}>Concluído</option></select></div>
-<div class="b"><label>Devolução → saldo MP (R$)</label><div style="display:flex;gap:6px"><input type="number" step="0.01" id="f-devolucao" value="${E(r.devolucao||'')}"><button class="btn s o" title="Devolver o valor total da compra" onclick="$('#f-devolucao').value=$('#f-valor').value">Total</button></div></div>
+<div class="b"><label>Devolução → saldo MP (R$)</label><div style="display:flex;gap:6px"><input type="number" step="0.01" id="f-devolucao" value="${E(r.devolucao||'')}"><button class="btn s o" title="Devolver o valor pago no boleto" onclick="devTotal()">Total</button></div></div>
 <div><label>Setor responsável</label><select id="f-setor"><option value="">Selecione...</option>${SETORES.map(x=>`<option ${x==r.setor?'selected':''}>${E(x)}</option>`).join('')}</select></div><div><label>Nº da nota fiscal</label><input id="f-nf" value="${E(r.nf)}"></div><div style="grid-column:span 2"><label>Observação</label><input id="f-obs" value="${E(r.obs)}"></div></div><div style="margin:14px 0"><label>Notas fiscais (PDF, XML, PNG, JPG - até 20 MB cada)</label><div id="fl">${EDIT?(NOTAS[EDIT]||[]).map(n=>`<div><a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>${ME.role=='admin'?` <button class="btn s o" onclick="delNota(${n.id})">remover</button>`:''}</div>`).join(''):''}</div><input type="file" id="f-files" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div><div class="err" id="fe"></div>
-<button class="btn" onclick="salvar()">Salvar</button> <button class="btn o" onclick="$('#fm').innerHTML=''">Cancelar</button></div>`;bol();$('#f-produto').focus()}
+<button class="btn" onclick="salvar()">Salvar</button> <button class="btn o" onclick="$('#fm').innerHTML=''">Cancelar</button></div>`;SPL=!!r.forma2;aplicaSplit();$('#f-produto').focus()}
 document.addEventListener('keydown',e=>{if(e.key=='Escape'&&$('#fm'))$('#fm').innerHTML=''});
-function bol(){const f=FORMAS.find(x=>x.nome==$('#f-forma').value);document.querySelectorAll('.b').forEach(e=>e.classList.toggle('hide',!(f&&f.tipo=='boleto')))}
-async function salvar(){document.querySelectorAll('#fm .btn').forEach(x=>x.disabled=true);const b={};['data','produto','qtd','valor','forma','status','setor','devolucao','obs','nf'].forEach(k=>b[k]=$('#f-'+k).value);
+function bol(){const t=i=>tpB($(i).value);document.querySelectorAll('.b').forEach(e=>e.classList.toggle('hide',!(t('#f-forma')||(SPL&&t('#f-forma2')))))}
+function aplicaSplit(){['d-v1','d-f2','d-v2'].forEach(i=>$('#'+i).classList.toggle('hide',!SPL));$('#f-div').textContent=SPL?'Remover divisão':'+ Dividir pagamento';if(!SPL)$('#d-w').classList.add('hide');bol()}
+function dividir(){SPL=!SPL;if(SPL){const o=FORMAS.find(f=>f.nome!=$('#f-forma').value);if(o&&$('#f-forma2').value==$('#f-forma').value)$('#f-forma2').value=o.nome}else{$('#f-valor1').value=$('#f-valor2').value=''}aplicaSplit();split(2)}
+function split(k){if(!SPL)return;const t=+$('#f-valor').value||0,a=$('#f-valor1'),b=$('#f-valor2'),r2=n=>Math.round(n*100)/100;if(k==1)b.value=r2(t-(+a.value||0));else a.value=r2(t-(+b.value||0));
+ const w=$('#d-w'),ruim=+a.value<0||+b.value<0;w.textContent=ruim?'Os valores não podem passar do total ('+R(t)+')':'';w.classList.toggle('hide',!ruim)}
+function devTotal(){const v=+$('#f-valor').value||0,v2=SPL?+$('#f-valor2').value||0:0;$('#f-devolucao').value=Math.round(((tpB($('#f-forma').value)?v-v2:0)+(SPL&&tpB($('#f-forma2').value)?v2:0))*100)/100}
+async function salvar(){document.querySelectorAll('#fm .btn').forEach(x=>x.disabled=true);const b={};['data','produto','qtd','valor','forma','status','setor','devolucao','obs','nf'].forEach(k=>b[k]=$('#f-'+k).value);b.forma2=SPL?$('#f-forma2').value:'';b.valor2=SPL?$('#f-valor2').value:'';
 try{const j=await api('compras'+(EDIT?'/'+EDIT:''),EDIT?'PUT':'POST',b);EDIT=EDIT||j.id;
 for(const f of $('#f-files').files){const r=await fetch('/compras/api/notas/'+EDIT+'?nome='+encodeURIComponent(f.name),{method:'POST',body:f});if(!r.ok)throw new Error((await r.json()).erro)}
 $('#fm').innerHTML='';EDIT=null;await load()}catch(e){if($('#fe'))$('#fe').textContent=e.message;document.querySelectorAll('#fm .btn').forEach(x=>x.disabled=false)}}
@@ -253,9 +282,10 @@ $('#m').innerHTML=`<div class="hero"><div><h1>Cadastros</h1><p>Setores e formas 
 async function addCfg(t){try{await api(t,'POST',t=='setores'?{nome:$('#cs').value}:{nome:$('#cf').value,tipo:$('#ct').value});cfg()}catch(e){$('#ce').textContent=e.message}}
 async function delCfg(t,i){const n=t=='setores'?SETORES[i]:FORMAS[i].nome;if(!confirm('Excluir "'+n+'"?'))return;try{await api(t+'/'+encodeURIComponent(n),'DELETE');cfg()}catch(e){$('#ce').textContent=e.message}}
 async function del(i){if(confirm('Excluir esta compra?')){await api('compras/'+i,'DELETE');load()}}
-const isBol=r=>(FORMAS.find(f=>f.nome==r.forma)||{}).tipo=='boleto';
+const tpB=n=>(FORMAS.find(f=>f.nome==n)||{}).tipo=='boleto',isBol=r=>tpB(r.forma)||tpB(r.forma2),bolVal=r=>Math.round(((tpB(r.forma)?r.valor-(r.valor2||0):0)+(tpB(r.forma2)?r.valor2||0:0))*100)/100,
+pagTxt=r=>r.forma2?E(r.forma)+' '+R(r.valor-r.valor2)+'<br>+ '+E(r.forma2)+' '+R(r.valor2):E(r.forma);
 const devCell=r=>!r.devolucao?'':r.status=='Concluído'?`<span class="tag ok">Devolvido</span><br>${R(r.devolucao)} → saldo MP`:`<span class="tag an">Aguardando boleto</span><br>${R(r.devolucao)} <small>(entra no saldo quando o boleto for Concluído)</small>`;
 const btnDev=r=>isBol(r)?(r.devolucao?`<button class="btn s o" onclick="devolver(${r.id},1)">Desfazer devolução</button>`:`<button class="btn s o" onclick="devolver(${r.id})">Devolver tudo</button>`):'';
-async function devolver(id,desfazer){const r=DATA.find(x=>x.id==id);if(!desfazer&&!confirm('Devolver o valor total ('+R(r.valor)+') de "'+r.produto+'"?'+(r.status=='Concluído'?' O valor volta ao saldo Mercado Pago.':' O valor entra no saldo quando o boleto for marcado como Concluído.')))return;try{await api('devolver/'+id,'POST',{desfazer:desfazer?1:0});load()}catch(e){alert(e.message)}}
+async function devolver(id,desfazer){const r=DATA.find(x=>x.id==id);if(!desfazer&&!confirm('Devolver o valor do boleto ('+R(bolVal(r))+') de "'+r.produto+'"?'+(r.status=='Concluído'?' O valor volta ao saldo Mercado Pago.':' O valor entra no saldo quando o boleto for marcado como Concluído.')))return;try{await api('devolver/'+id,'POST',{desfazer:desfazer?1:0});load()}catch(e){alert(e.message)}}
 new MutationObserver(()=>document.querySelectorAll('input:not([autocomplete]),textarea:not([autocomplete])').forEach(e=>e.setAttribute('autocomplete','off'))).observe(document.body,{childList:true,subtree:true});
 boot()""" + '</script></body></html>')
