@@ -213,10 +213,10 @@ def handle(h, c, m, sub, u, papel):
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         '<title>NexLog Compras</title>' + HEAD_TEMA + '<style>' + CSS +
         '#fm:not(:empty){position:fixed;inset:0;background:#0008;z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh 3vw}#fm .card{width:min(900px,100%);margin:0}'
-        'main{padding:20px 2vw}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
+        'main{padding:20px 2vw 90px}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
         'table.fx th{position:sticky;top:0;z-index:2}.ac{display:flex;flex-wrap:wrap;gap:4px}.ac .btn{padding:4px 9px;font-size:12px;text-align:center;flex:1 1 auto}.hero{padding:26px 40px}'
         '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),$=s=>document.querySelector(s),R=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
-let FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,SPL=false,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
+let SEL=new Set(),VIS=[],FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,SPL=false,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
 async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){location='/';throw new Error('Sessão expirada')}
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
@@ -225,7 +225,7 @@ function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top
 <div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><a href="/" class="logoa" title="Voltar ao Hub" aria-label="Voltar ao Hub"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"></a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
 ${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'},{id:'compras',t:'Compras',ic:'compras'}].concat(adm?[{id:'cfg',t:'Cadastros',ic:'cad'}]:[]).concat([{s:'Ferramentas'},{href:'/compras/api/export.csv',t:'Exportar CSV',ic:'csv'}]).concat(adm?[{href:'/#historico-compras',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go(VIEW)}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
-function go(v){VIEW=v;menuFechar();marcaMenu(v);v=='compras'?load():cfg()}
+function go(v){VIEW=v;if(v!='compras'){const b=$('#selbar');if(b)b.style.display='none'}menuFechar();marcaMenu(v);v=='compras'?load():cfg()}
 async function load(){const j=await api('compras');DATA=j.compras;SALDO=j.saldo;NOTAS=j.notas;SETORES=j.setores;FORMAS=j.formas;drawCompras()}
 function drawCompras(){
 $('#m').innerHTML=`<div class="hero"><div><h1>Compras</h1><p>Lançamentos do Mercado Livre</p></div>
@@ -238,6 +238,13 @@ $('#m').innerHTML=`<div class="hero"><div><h1>Compras</h1><p>Lançamentos do Mer
 <div class="rap"><button class="btn s o" onclick="periodo(0)">Este mês</button><button class="btn s o" onclick="periodo(-1)">Mês passado</button></div>
 <div class="acoes"><button class="btn s o" onclick="limpaF()">Limpar filtros</button><button class="btn s" onclick="filtrosFechar()">Fechar</button></div></div></div></div><div class="tw" id="tb"></div></div><div id="fm"></div>`;tabela()}
 function periodo(off){const [a,b]=periodoMes(off);F.de=a;F.ate=b;$('#fde').value=a;$('#fate').value=b;tabela()}
+function selUm(id,on){on?SEL.add(id):SEL.delete(id);selBarra()}
+function selTodos(on){VIS.forEach(id=>on?SEL.add(id):SEL.delete(id));document.querySelectorAll('.ck-r').forEach(e=>e.checked=on);selBarra()}
+function selLimpar(){SEL.clear();document.querySelectorAll('.ck-r').forEach(e=>e.checked=false);selBarra()}
+function selBarra(){const a=DATA.filter(r=>SEL.has(r.id)),t=a.reduce((s,r)=>s+r.valor,0);let b=$('#selbar');
+if(!b){b=document.createElement('div');b.id='selbar';b.style.cssText='position:fixed;left:0;right:0;bottom:0;z-index:40;background:#1e293b;color:#fff;padding:12px 6vw;display:flex;gap:16px;align-items:center;justify-content:center;flex-wrap:wrap;box-shadow:0 -4px 16px #0005';document.body.appendChild(b)}
+b.style.display=a.length?'flex':'none';b.innerHTML=`<span>${a.length} selecionada(s)</span><b style="font-size:20px">Soma: ${R(t)}</b><button class="btn s" onclick="selLimpar()">Limpar seleção</button>`;
+const c=$('#ck-all');if(c)c.checked=VIS.length>0&&VIS.every(id=>SEL.has(id))}
 function limpaF(){F={q:'',de:'',ate:'',setor:'',forma:''};drawCompras()}
 function ordenar(k){ORD=ORD.k==k?{k,d:-ORD.d}:{k,d:1};tabela()}
 const seta=k=>ORD.k==k?(ORD.d>0?' ▲':' ▼'):'';
@@ -247,9 +254,9 @@ const k=ORD.k,num=k=='qtd'||k=='valor';rows.sort((a,b)=>{const x=num?a[k]:N(a[k]
 const tot=rows.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=rows.filter(r=>r.status=='Em análise').reduce((s,r)=>s+bolVal(r),0),nf=['de','ate','setor','forma'].filter(x=>F[x]).length;
 $('#k-tot').textContent=R(tot);$('#k-pend').textContent=R(pend);$('#k-sub').textContent=(nf||F.q)?'(somente o que está filtrado)':'';$('#fcnt').textContent=nf||'';
 const th=(k,t,w)=>`<th class="ord" style="width:${w}%" onclick="ordenar('${k}')">${t}${seta(k)}</th>`;
-$('#tb').innerHTML='<table class="fx">'+'<tr>'+th('data','Data',7)+th('produto','Produto',15)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',14)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:21%"></th></tr>'+rows.map(r=>`<tr><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
+$('#tb').innerHTML='<table class="fx">'+'<tr><th style="width:3%"><input type="checkbox" id="ck-all" style="width:auto" onchange="selTodos(this.checked)"></th>'+th('data','Data',7)+th('produto','Produto',15)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',14)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:18%"></th></tr>'+rows.map(r=>`<tr><td><input type="checkbox" class="ck-r" style="width:auto" ${SEL.has(r.id)?'checked':''} onchange="selUm(${r.id},this.checked)"></td><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
 <td>${pagTxt(r)}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${E(r.status)}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
-<td><div class="ac">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>')}
+<td><div class="ac">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>');VIS=rows.map(r=>r.id);selBarra()}
 function abrirForm(id,dup){let r=DATA.find(x=>x.id==id);const hoje=isoData(new Date());
  if(r&&dup){r={...r,data:hoje,status:'Em análise',devolucao:0,nf:''};EDIT=null}else if(r){EDIT=id}else{r={data:hoje,forma:'Boleto',status:'Em análise',qtd:1};EDIT=null}
 $('#fm').innerHTML=`<div class="card"><h3>${EDIT?'Editar':dup?'Duplicar':'Nova'} compra</h3><div class="gr"><div><label>Data</label><input type="date" id="f-data" value="${E(r.data)}"></div><div style="grid-column:span 2"><label>Produto</label><input id="f-produto" value="${E(r.produto)}"></div>
