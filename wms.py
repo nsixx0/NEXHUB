@@ -724,6 +724,7 @@ const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase();
 const R=v=>(+v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),Q=v=>(+v||0).toLocaleString('pt-BR',{maximumFractionDigits:3}),D=s=>s?s.split('-').reverse().join('/'):'';
 let ME,ITENS=[],SETORES=[],TIPO='entrada',EDIT=null,ADM=false,MOVS=[],FORN=[],LOCAIS=[],UNIDS=[],GRUPOS=[];
 let PF={de:'',ate:''},EF={so:false,cat:'',loc:'',q:''},HF={item:'',tipo:'',setor:'',de:'',ate:'',q:''},VF={q:'',loc:''};
+let LOTE=(()=>{try{return localStorage.getItem('nx-lote')!='0'}catch(e){return true}})(),LCTX=false,SESS=[];
 const UNID=['un','cx','pç','kg','g','L','ml','m','rolo','pct','par','kit','saco','fardo'];
 async function api(p,m='GET',b){const r=await fetch(API+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){location='/';throw new Error('Sessão expirada')}const j=await r.json();if(!r.ok)throw new Error(j.erro||'Erro');return j}
@@ -740,7 +741,7 @@ async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.set
 function selNovo(id,lista,val,ph){const l=[...new Set([...lista,...(val&&!lista.includes(val)?[val]:[])])];return `<select id="${id}" onchange="novoSel('${id}')"><option value="">${ph}</option>${l.map(x=>`<option ${x==val?'selected':''}>${E(x)}</option>`).join('')}<option value="__novo">+ Novo...</option></select><input id="${id}-n" class="hide" placeholder="Digite o novo valor" style="margin-top:6px">`}
 function novoSel(id){const n=$('#'+id).value=='__novo';$('#'+id+'-n').classList.toggle('hide',!n);if(n)$('#'+id+'-n').focus()}
 const vSel=id=>$('#'+id).value=='__novo'?$('#'+id+'-n').value.trim():$('#'+id).value;
-function go(v){menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,consumo,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos,backup})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
+function go(v){$('#m').onkeydown=null;menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,consumo,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos,backup})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
 const bars=(a,lab,fmt,key,cls='')=>{const mx=Math.max(...a.map(x=>x[key]||0),1);return a.length?a.map(x=>`<div class="br"><span title="${E(x[lab])}">${E(x[lab]||'—')}</span><div class="bb ${cls}"><i style="width:${(x[key]||0)/mx*100}%"></i></div><b>${fmt(x)}</b></div>`).join(''):'<p class="muted">Sem dados no período.</p>'};
 const rapidos=(fn)=>`<div class="rap"><button class="btn s o" onclick="${fn}(0)">Este mês</button><button class="btn s o" onclick="${fn}(-1)">Mês passado</button><button class="btn s o" onclick="${fn}(30)">Últimos 30 dias</button><button class="btn s o" onclick="${fn}(null)">Todo o período</button></div>`;
 const rangeRap=off=>{if(off===null)return ['',''];if(off===30){const h=new Date(),a=new Date(h.getFullYear(),h.getMonth(),h.getDate()-30);return [isoData(a),isoData(h)]}return periodoMes(off)};
@@ -801,16 +802,18 @@ h+=`<div style="margin-top:14px"><button class="btn s" onclick="etqItem(${i.id})
 /* ---------- Movimentar ---------- */
 async function mov(){await carregar();const hj=isoData(new Date());
 $('#m').innerHTML=hero('Movimentar','Entradas (compras) e saídas (consumo por setor)')+`<div class="seg"><button id="t-entrada" onclick="setTipo('entrada')">Entrada</button><button id="t-saida" onclick="setTipo('saida')">Saída</button></div>
-<div class="card"><div class="gr"><div style="grid-column:span 2"><label>Item</label><input id="f-busca" placeholder="Filtrar por nome ou código (ou leia o código de barras e tecle Enter)" oninput="montaItens()" onkeydown="buscaKey(event)" style="margin-bottom:6px"><select id="f-item" onchange="infoItem()"></select><small id="info"></small></div>
+<div class="card"><div class="gr"><div style="grid-column:span 2"><label>Item</label><input id="f-busca" placeholder="Filtrar por nome ou código (ou leia o código de barras e tecle Enter)" oninput="montaItens()" style="margin-bottom:6px"><select id="f-item" size="5" onchange="infoItem()"></select><small id="info"></small></div>
 <div><label>Data</label><input type="date" id="f-data" value="${hj}"></div><div><label>Quantidade</label><input type="number" step="any" min="0" id="f-qtd"></div>
-<div class="e"><label>Valor unitário (R$)</label><input type="number" step="0.01" min="0" id="f-vu"></div><div class="e"><label>Validade</label><input type="date" id="f-val"><small class="muted" id="f-val-d"></small></div><div class="e"><label>Nº da nota fiscal</label><input id="f-nf"></div><div class="e"><label>Fornecedor</label>${selNovo('f-forn',FORN,'','Selecione...')}</div>
-<div class="s"><label>Setor de destino</label><select id="f-setor" onchange="trChg()"><option value="">Selecione...</option>${SETORES.map(s=>`<option>${E(s)}</option>`).join('')}</select></div><div class="s"><label>Nº da requisição</label><input id="f-req"></div><div class="s"><label>Responsável</label><input id="f-resp" placeholder="Quem retirou"></div><div id="f-tr-w" class="hide"><label>Transportadora</label><input id="f-tr"></div><div class="s" style="grid-column:span 2"><label>Motivo / observação</label><input id="f-motivo"></div></div>
+<div class="e"><label>Valor unitário (R$)</label><input type="number" step="0.01" min="0" id="f-vu"></div><div class="e"><label>Validade</label><input type="date" id="f-val"><small class="muted" id="f-val-d"></small></div><div class="e"><label>Nº da nota fiscal</label><input id="f-nf"></div><div class="e"><label>Fornecedor</label><input id="f-forn" list="dl-forn" placeholder="Digite o fornecedor"><datalist id="dl-forn">${FORN.map(x=>`<option value="${E(x)}">`).join('')}</datalist></div>
+<div class="s"><label>Setor de destino</label><input id="f-setor" list="dl-set" placeholder="Digite o setor" oninput="trChg()"><datalist id="dl-set">${SETORES.map(s=>`<option value="${E(s)}">`).join('')}</datalist></div><div class="s"><label>Nº da requisição</label><input id="f-req"></div><div class="s"><label>Responsável</label><input id="f-resp" placeholder="Quem retirou"></div><div id="f-tr-w" class="hide"><label>Transportadora</label><input id="f-tr"></div><div class="s" style="grid-column:span 2"><label>Motivo / observação</label><input id="f-motivo"></div></div>
 <div id="novo" class="hide" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--l)"><h3 style="margin-top:0">Novo item — primeira entrada</h3><div class="gr"><div><label>Código</label><input id="n-cod"><small>Gerado automaticamente. Apague e digite o código do fabricante, se preferir.</small></div><div style="grid-column:span 2"><label>Nome do item</label><input id="n-nome"></div>
 <div><label>Unidade</label>${selNovo('n-un',UNIDS,'un','Selecione...')}</div><div><label>Estoque mínimo</label><input type="number" step="any" min="0" id="n-min" value="0"></div><div><label>Localização</label>${selNovo('n-loc',LOCAIS,'','Sem localização')}</div>
 <div><label>Categoria</label><select id="n-cat" onchange="$('#n-vd-w').classList.toggle('hide',this.value!='consumivel')"><option value="">Material / outros (sem validade)</option><option value="consumivel">Consumível (tem validade)</option></select></div><div id="n-vd-w" class="hide"><label>Validade (dias)</label><input type="number" min="1" step="1" id="n-vd" placeholder="Ex.: 180"></div></div></div>
 <div class="e" style="margin:14px 0"><label>Notas fiscais (PDF, XML, PNG, JPG - até 20 MB cada)</label><input type="file" id="f-files" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div>
 <div class="s" style="margin:14px 0"><label>Requisição dos itens (PDF, foto ou XML - até 20 MB cada)</label><input type="file" id="f-reqs" multiple accept=".pdf,.xml,.png,.jpg,.jpeg"></div>
-<div style="margin-top:14px"><button class="btn" onclick="salvarMov()">Registrar</button></div><div class="err" id="fe"></div><div class="okm" id="fo"></div></div>`;setTipo(TIPO)}
+<div style="margin-top:14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap"><button class="btn" onclick="salvarMov()">Registrar</button><label class="ck" style="margin:0"><input type="checkbox" id="f-lote" ${LOTE?'checked':''} onchange="LOTE=this.checked;LCTX=false;try{localStorage.setItem('nx-lote',LOTE?1:0)}catch(e){}"> Lote rápido (mantém tipo, setor, requisição e responsável)</label></div><small class="muted">Enter = próximo campo · Ctrl+Enter = registrar · F2 = entrada/saída · Esc = novo lançamento (limpa tudo) · ↑/↓ = escolher item</small><div class="err" id="fe"></div><div class="okm" id="fo"></div></div><div class="card hide" id="sess"></div>`;setTipo(TIPO);$('#m').onkeydown=mvKey;
+try{const p=JSON.parse(localStorage.getItem('nx-mv')||'{}');$('#f-setor').value=p.setor||'';$('#f-forn').value=p.forn||'';$('#f-resp').value=p.resp||''}catch(e){}
+trChg();mvSess();$('#f-busca').focus()}
 function setTipo(t){TIPO=t;setTimeout(trChg);['entrada','saida'].forEach(x=>$('#t-'+x).classList.toggle('on',x==t));document.querySelectorAll('.e').forEach(e=>e.classList.toggle('hide',t!='entrada'));document.querySelectorAll('.s').forEach(e=>e.classList.toggle('hide',t!='saida'));montaItens()}
 function montaItens(){const q=N($('#f-busca').value),atual=$('#f-item').value,l=ITENS.filter(i=>!q||N(i.codigo+' '+i.nome).includes(q));
 $('#f-item').innerHTML=`<option value="">${l.length?'Selecione o item...':'Nenhum item encontrado'}</option>${TIPO=='entrada'?'<option value="__novo">+ Novo item (primeira entrada)</option>':''}${l.map(i=>`<option value="${i.id}">${E(i.codigo)} — ${E(i.nome)}</option>`).join('')}`;
@@ -820,11 +823,45 @@ function infoItem(){const v=$('#f-item').value,i=ITENS.find(x=>x.id==v);$('#novo
 if(v=='__novo'&&!$('#n-cod').value)api('proximo-codigo').then(j=>{if(!$('#n-cod').value)$('#n-cod').value=j.codigo});
 $('#info').textContent=i?`Saldo atual: ${Q(i.saldo)} ${i.unidade}${i.localizacao?' · Local: '+i.localizacao:''}`:'';
 const d=$('#f-val-d');if(d)d.textContent=i&&i.categoria=='consumivel'?`Item consumível: se deixar em branco, a validade será a data + ${i.validade_dias} dias.`:''}
-async function salvarMov(){$('#fe').textContent=$('#fo').textContent='';const v=$('#f-item').value;if(!v)return $('#fe').textContent='Selecione o item';
-const b={tipo:TIPO,data:$('#f-data').value,qtd:$('#f-qtd').value,valor_unit:$('#f-vu').value,validade:$('#f-val').value,nf:TIPO=='entrada'?$('#f-nf').value:$('#f-req').value,fornecedor:vSel('f-forn'),setor:$('#f-setor').value,responsavel:$('#f-resp').value,transportadora:$('#f-tr').value,motivo:$('#f-motivo').value};
+/* ---------- Lançamento rápido (teclado) ---------- */
+function mvSeq(){const novo=$('#f-item').value=='__novo',n=novo?['n-nome']:[];
+ if(LCTX)return ['f-busca'].concat(n,['f-qtd'],TIPO=='entrada'?['f-vu']:[]);
+ return ['f-busca'].concat(n,['f-qtd'],TIPO=='entrada'?['f-vu','f-nf','f-forn']:['f-setor','f-req','f-resp'].concat($('#f-tr-w').classList.contains('hide')?[]:['f-tr']))}
+function mvNext(id){const q=mvSeq(),i=q.indexOf(id);if(i<0||i==q.length-1)return salvarMov();const e=$('#'+q[i+1]);e.focus();if(e.select)e.select()}
+function mvPick(){const s=$('#f-item'),v=N($('#f-busca').value.trim());if(!v&&!s.value)return false;
+ const l=ITENS.filter(i=>N(i.codigo+' '+i.nome).includes(v)),ex=ITENS.find(x=>N(x.codigo)==v),at=l.find(x=>x.id==s.value),i=ex||at||l[0];
+ if(i){s.value=i.id;infoItem();return true}
+ if(TIPO=='entrada'){s.value='__novo';infoItem();return true}
+ $('#fe').textContent='Item não encontrado';return false}
+function mvSetor(){const e=$('#f-setor'),v=N(e.value.trim());if(!v)return false;const m=SETORES.find(x=>N(x)==v)||SETORES.find(x=>N(x).startsWith(v))||SETORES.find(x=>N(x).includes(v));
+ if(!m){$('#fe').textContent='Setor não encontrado';return false}e.value=m;trChg();return true}
+function mvLimpa(t){['f-busca','f-qtd','f-vu','f-val','n-cod','n-nome'].forEach(i=>$('#'+i).value='');$('#f-files').value=$('#f-reqs').value='';
+ if(t){['f-nf','f-forn','f-setor','f-req','f-resp','f-tr','f-motivo'].forEach(i=>$('#'+i).value='');LCTX=false;trChg()}
+ $('#f-item').value='';montaItens();$('#f-busca').focus()}
+function mvSess(){const e=$('#sess');if(!e)return;e.classList.toggle('hide',!SESS.length);
+ e.innerHTML=SESS.length?`<h3 style="margin-top:0">Lançado nesta sessão (${SESS.length})</h3><table><tr><th>Tipo</th><th>Item</th><th class="num">Qtd</th><th>Setor / Fornecedor</th><th class="num">Saldo</th></tr>${SESS.slice(0,15).map(x=>`<tr><td><span class="tag ${x.t=='entrada'?'ok':'w'}">${x.t=='entrada'?'Entrada':'Saída'}</span></td><td>${E(x.nome)}</td><td class="num">${Q(x.qtd)} ${E(x.un)}</td><td>${E(x.dest)}</td><td class="num">${Q(x.saldo)}</td></tr>`).join('')}</table>`:''}
+function mvKey(e){const t=e.target,id=t.id;
+ if(e.key=='F2'){e.preventDefault();LCTX=false;setTipo(TIPO=='entrada'?'saida':'entrada');$('#f-busca').focus();return}
+ if(e.key=='Escape'&&!document.getElementById('pp')){mvLimpa(1);return}
+ if(e.ctrlKey&&e.key=='Enter'){e.preventDefault();if(id=='f-setor'&&!mvSetor())return;salvarMov();return}
+ if(id=='f-busca'&&(e.key=='ArrowDown'||e.key=='ArrowUp')){e.preventDefault();const s=$('#f-item'),o=[...s.options].filter(x=>x.value&&x.value!='__novo'),i=o.indexOf(s.selectedOptions[0]),n=o[Math.max(0,Math.min(o.length-1,i+(e.key=='ArrowDown'?1:-1)))];if(n){s.value=n.value;infoItem()}return}
+ if(e.key!='Enter'||t.tagName=='BUTTON'||t.type=='file'||t.type=='checkbox')return;
+ e.preventDefault();$('#fe').textContent='';
+ if(id=='f-busca'&&!mvPick())return;
+ if(id=='f-setor'&&!mvSetor())return;
+ mvNext(id)}
+async function salvarMov(){if(salvarMov.b)return;$('#fe').textContent=$('#fo').textContent='';const v=$('#f-item').value;if(!v)return $('#fe').textContent='Selecione o item';
+const b={tipo:TIPO,data:$('#f-data').value,qtd:$('#f-qtd').value,valor_unit:$('#f-vu').value,validade:$('#f-val').value,nf:TIPO=='entrada'?$('#f-nf').value:$('#f-req').value,fornecedor:$('#f-forn').value.trim(),setor:$('#f-setor').value.trim(),responsavel:$('#f-resp').value,transportadora:$('#f-tr').value,motivo:$('#f-motivo').value};
+if(TIPO=='saida'){const s=SETORES.find(x=>N(x)==N(b.setor));if(s)b.setor=s}
 if(v=='__novo')b.novo_item={codigo:$('#n-cod').value.trim(),nome:$('#n-nome').value,unidade:vSel('n-un')||'un',minimo:$('#n-min').value,localizacao:vSel('n-loc'),categoria:$('#n-cat').value,validade_dias:$('#n-vd').value};else b.item_id=+v;
+salvarMov.b=1;
 try{const j=await api('mov','POST',b);let falhas=0;for(const f of $(TIPO=='entrada'?'#f-files':'#f-reqs').files){const r=await fetch(API+'anexo/'+j.id+'?nome='+encodeURIComponent(f.name),{method:'POST',body:f});if(!r.ok)falhas++}
- await mov();$('#fo').textContent=(j.codigo_novo?`Item criado com o código ${j.codigo_novo}. `:'')+`Registrado. Saldo de ${j.nome}: ${Q(j.saldo)} ${j.unidade}`+(falhas?` (${falhas} anexo(s) não enviado(s))`:'')}catch(e){$('#fe').textContent=e.message}}
+ if(v=='__novo')await carregar();else{const it=ITENS.find(x=>x.id==b.item_id);if(it)it.saldo=j.saldo}
+ SESS.unshift({t:TIPO,nome:j.nome,qtd:+b.qtd,un:j.unidade,saldo:j.saldo,dest:TIPO=='entrada'?b.fornecedor:b.setor});
+ try{localStorage.setItem('nx-mv',JSON.stringify({setor:b.setor||($('#f-setor').value),forn:b.fornecedor,resp:b.responsavel}))}catch(e){}
+ LCTX=LOTE;mvLimpa(!LOTE);mvSess();
+ $('#fo').textContent=(j.codigo_novo?`Item criado com o código ${j.codigo_novo}. `:'')+`Registrado. Saldo de ${j.nome}: ${Q(j.saldo)} ${j.unidade}`+(falhas?` (${falhas} anexo(s) não enviado(s))`:'')}
+catch(e){$('#fe').textContent=e.message}finally{salvarMov.b=0}}
 /* ---------- Histórico ---------- */
 function hPer(off){const [a,b]=rangeRap(off);HF.de=a;HF.ate=b;$('#hd').value=a;$('#ha').value=b;hist2()}
 async function hist(){await carregar();
