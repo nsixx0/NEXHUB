@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """NexLog Compras (Mercado Livre) - módulo do NexLog Hub. Não roda sozinho: execute  python nexlog.py"""
 import csv, io, os, shutil, secrets, sqlite3
+from datetime import date, timedelta
 from urllib.parse import unquote, quote, urlparse, parse_qs
 from tema import CSS, JS_COMUM, HEAD_TEMA
 import seguranca
@@ -16,12 +17,16 @@ def init(c):
       forma TEXT, status TEXT, setor TEXT, devolucao REAL DEFAULT 0, obs TEXT, criado_por TEXT, criado_em TEXT, nf TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS cmp_setores(id INTEGER PRIMARY KEY, nome TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS cmp_formas(id INTEGER PRIMARY KEY, nome TEXT UNIQUE, tipo TEXT DEFAULT 'comum');
-    CREATE TABLE IF NOT EXISTS cmp_notas(id INTEGER PRIMARY KEY, compra_id INTEGER, nome TEXT, arquivo TEXT, enviado_por TEXT, enviado_em TEXT);""")
+    CREATE TABLE IF NOT EXISTS cmp_notas(id INTEGER PRIMARY KEY, compra_id INTEGER, nome TEXT, arquivo TEXT, enviado_por TEXT, enviado_em TEXT);
+    CREATE TABLE IF NOT EXISTS cmp_config(chave TEXT PRIMARY KEY, valor TEXT);""")
     # pagamento dividido: 2ª forma e o valor pago nela (valor = total da compra; 1ª forma = valor - valor2)
+    # arquivo: vazio = compra ativa; '2026-S2' = arquivada nesse semestre
     cols = [r[1] for r in c.execute("PRAGMA table_info(cmp_compras)")]
-    for col, ddl in (("forma2", "TEXT DEFAULT ''"), ("valor2", "REAL DEFAULT 0")):
+    for col, ddl in (("forma2", "TEXT DEFAULT ''"), ("valor2", "REAL DEFAULT 0"), ("arquivo", "TEXT DEFAULT ''")):
         if col not in cols: c.execute(f"ALTER TABLE cmp_compras ADD COLUMN {col} {ddl}")
     os.makedirs(ANEXOS, exist_ok=True)
+    # o arquivamento automático só vale para semestres encerrados depois desta data (o passado é decidido pelo administrador)
+    c.execute("INSERT OR IGNORE INTO cmp_config(chave,valor) VALUES('auto_desde',?)", (date.today().isoformat(),))
     migrar(c)
     if not c.execute("SELECT 1 FROM cmp_formas").fetchone():
         c.executemany("INSERT INTO cmp_formas(nome,tipo) VALUES(?,?)", [("Boleto", "boleto"), ("Pix", "comum"), ("Cartão de crédito", "comum"), ("Saldo Mercado Pago", "saldo")])
@@ -64,8 +69,62 @@ def migrar(c):
         c.rollback(); print("ATENÇÃO: falha ao importar o compras.db:", e)
 
 
+# ---------- arquivamento semestral (S1 = jan-jun, S2 = jul-dez; chave "2026-S2") ----------
+def sem_de(d): return f"{d[:4]}-S{1 if int(d[5:7]) <= 6 else 2}"
+def rot(k): return f"{k[6]}º semestre de {k[:4]}"
+def inicio_sem(hoje): return date(hoje.year, 1 if hoje.month <= 6 else 7, 1)
+def fim_sem(k): return f"{k[:4]}-06-30" if k[6] == "1" else f"{k[:4]}-12-31"
+
+
+def pendentes(c, hoje=None):
+    """Semestres já encerrados que ainda têm compras ativas (ex.: ['2026-S2'])."""
+    hoje = hoje or date.today()
+    return sorted({sem_de(r[0]) for r in c.execute("SELECT data FROM cmp_compras WHERE arquivo='' AND data<?", (inicio_sem(hoje).isoformat(),)) if len(r[0] or "") == 10})
+
+
+def arquivar_semestre(c, ano, sem, hoje=None):
+    """Marca as compras do semestre como arquivadas e move as notas para anexos/compras/arquivo/<chave>/. Só semestres encerrados."""
+    hoje = hoje or date.today()
+    if sem not in (1, 2) or not 2000 <= ano <= 2100: raise ValueError("Semestre inválido")
+    chave = f"{ano}-S{sem}"; ini = f"{ano}-{'01' if sem == 1 else '07'}-01"; fim = fim_sem(chave)
+    if fim >= hoje.isoformat(): raise ValueError("Esse semestre ainda não terminou")
+    ids = [r[0] for r in c.execute("SELECT id FROM cmp_compras WHERE arquivo='' AND data BETWEEN ? AND ?", (ini, fim))]
+    if not ids: raise ValueError("Não há compras ativas nesse semestre")
+    pasta = os.path.join(ANEXOS, "arquivo", chave); os.makedirs(pasta, exist_ok=True)
+    for cid in ids:
+        for n in c.execute("SELECT id,arquivo FROM cmp_notas WHERE compra_id=?", (cid,)).fetchall():
+            if n["arquivo"].startswith("arquivo/"): continue
+            nome = os.path.basename(n["arquivo"])
+            try: shutil.move(os.path.join(ANEXOS, n["arquivo"]), os.path.join(pasta, nome))
+            except OSError: continue
+            c.execute("UPDATE cmp_notas SET arquivo=? WHERE id=?", (f"arquivo/{chave}/{nome}", n["id"]))
+        c.execute("UPDATE cmp_compras SET arquivo=? WHERE id=?", (chave, cid))
+    c.commit(); return len(ids)
+
+
+_AUTO = {"dia": ""}
+def auto_arquivar(c):
+    """Passada 1 semana do fim do semestre, arquiva sozinho (só semestres encerrados após a ativação do recurso). Checa 1x por dia; devolve o nº de compras arquivadas."""
+    hoje = date.today(); total = 0
+    if _AUTO["dia"] == hoje.isoformat(): return 0
+    _AUTO["dia"] = hoje.isoformat()
+    try:
+        if hoje < inicio_sem(hoje) + timedelta(days=7): return 0
+        r = c.execute("SELECT valor FROM cmp_config WHERE chave='auto_desde'").fetchone(); desde = r[0] if r else hoje.isoformat()
+        for k in pendentes(c, hoje):
+            if fim_sem(k) < desde: continue
+            try: n = arquivar_semestre(c, int(k[:4]), int(k[6]), hoje)
+            except ValueError: continue
+            total += n
+            c.execute("INSERT INTO auditoria(quando,usuario,ip,evento,app,detalhe) VALUES(datetime('now','localtime'),'Sistema','',?,'compras',?)",
+                      (f"arquivou automaticamente o {rot(k)}", f"{n} compra(s) e respectivas notas movidas para o arquivo")); c.commit()
+    except Exception as e: print("ATENÇÃO: falha no arquivamento automático:", e)
+    return total
+
+
 def saldo(c):
     # devolução de compra com boleto CONCLUÍDO entra no saldo MP automaticamente; a parte paga com saldo MP sai dele
+    # (soma TODAS as compras, inclusive as arquivadas)
     cred = c.execute("SELECT COALESCE(SUM(devolucao),0) FROM cmp_compras WHERE status='Concluído' AND (forma IN (SELECT nome FROM cmp_formas WHERE tipo='boleto') OR forma2 IN (SELECT nome FROM cmp_formas WHERE tipo='boleto'))").fetchone()[0]
     deb = c.execute("SELECT COALESCE(SUM(CASE WHEN forma IN (SELECT nome FROM cmp_formas WHERE tipo='saldo') THEN valor-valor2 ELSE 0 END "
                     "+ CASE WHEN forma2 IN (SELECT nome FROM cmp_formas WHERE tipo='saldo') THEN valor2 ELSE 0 END),0) FROM cmp_compras").fetchone()[0]
@@ -107,6 +166,7 @@ def salvar(c, d, i, u, h=None):
          valor, f, status, setor, seguranca.numero(d, "devolucao", "Devolução") if bol else 0,
          seguranca.texto(d, "obs", 1000), seguranca.texto(d, "nf", 60), f2, v2)
     if v[7] > bv + 0.001: raise ValueError("A devolução não pode ser maior que o valor pago no boleto")
+    if c.execute("SELECT 1 FROM cmp_compras WHERE arquivo=?", (sem_de(v[0]),)).fetchone(): raise ValueError("O semestre dessa data já está arquivado; use uma data do semestre atual")
     if i is None:
         i = c.execute("INSERT INTO cmp_compras(data,produto,qtd,valor,forma,status,setor,devolucao,obs,nf,forma2,valor2,criado_por,criado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))",
                       v + (u["nome"],)).lastrowid
@@ -115,6 +175,7 @@ def salvar(c, d, i, u, h=None):
     else:
         old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
         if not old: raise ValueError("Compra não encontrada")
+        if old["arquivo"]: raise ValueError("Compra arquivada: somente leitura")
         dif = [f"{nome}: {_f(old[k])} → {_f(v[n])}" for n, (k, nome) in enumerate(CAMPOS) if _f(old[k]) != _f(v[n])]
         c.execute("UPDATE cmp_compras SET data=?,produto=?,qtd=?,valor=?,forma=?,status=?,setor=?,devolucao=?,obs=?,nf=?,forma2=?,valor2=? WHERE id=?", v + (i,))
         c.commit()
@@ -123,18 +184,23 @@ def salvar(c, d, i, u, h=None):
 
 
 def avisos(c):
-    """Avisos mostrados no Hub (Compras não tem alertas: evita poluir a tela)."""
-    return []
+    """Avisos do Hub: semestre encerrado aguardando arquivamento."""
+    auto_arquivar(c); hoje = date.today(); lim = (inicio_sem(hoje) + timedelta(days=7)).strftime("%d/%m/%Y")
+    r = c.execute("SELECT valor FROM cmp_config WHERE chave='auto_desde'").fetchone(); desde = r[0] if r else ""
+    return [{"texto": f"{rot(k)} encerrado: o administrador pode arquivar" + (f" até {lim} (depois é automático)" if fim_sem(k) >= desde else ""), "nivel": "info"} for k in pendentes(c, hoje)]
 
 
 def handle(h, c, m, sub, u, papel):
     adm = papel == "admin"
+    if auto_arquivar(c): h._mut = True  # força o backup após um arquivamento automático
     if m == "GET" and sub == "/": return h.send(PAGE.encode(), ctype="text/html")
     if sub == "/api/compras" and m == "GET":
-        rows = [dict(r) for r in c.execute("SELECT * FROM cmp_compras ORDER BY data DESC, id DESC")]
+        arq = parse_qs(urlparse(h.path).query).get("arquivo", [""])[0]
+        rows = [dict(r) for r in c.execute("SELECT * FROM cmp_compras WHERE arquivo=? ORDER BY data DESC, id DESC", (arq,))]
         nt = {}
         for n in c.execute("SELECT id,compra_id,nome FROM cmp_notas ORDER BY id"): nt.setdefault(n["compra_id"], []).append({"id": n["id"], "nome": n["nome"]})
-        return h.send({"compras": rows, "saldo": saldo(c), "notas": nt,
+        return h.send({"compras": rows, "saldo": saldo(c), "notas": nt, "pendentes": pendentes(c),
+                       "arquivos": [r[0] for r in c.execute("SELECT DISTINCT arquivo FROM cmp_compras WHERE arquivo<>'' ORDER BY arquivo DESC")],
                        "setores": [r[0] for r in c.execute("SELECT nome FROM cmp_setores ORDER BY nome")],
                        "formas": [dict(r) for r in c.execute("SELECT nome,tipo FROM cmp_formas ORDER BY id")]})
     if sub == "/api/compras" and m == "POST": return h.send({"ok": 1, "id": salvar(c, h.body(), None, u, h)})
@@ -144,6 +210,7 @@ def handle(h, c, m, sub, u, papel):
         if m == "DELETE":
             if not adm: return h.send({"erro": "Somente o administrador exclui"}, 403)
             old = c.execute("SELECT * FROM cmp_compras WHERE id=?", (i,)).fetchone()
+            if old and old["arquivo"]: return h.send({"erro": "Compra arquivada: somente leitura"}, 400)
             if old: h.log(u, "compras", f"excluiu a compra #{i}: {old['produto']}", f"{old['data']} · {_f(old['valor'])} · {old['forma']}" + (f" + {old['forma2']} {_f(old['valor2'])}" if old['forma2'] else "") + f" · setor {old['setor']} · lançada por {old['criado_por']}")
             for n in c.execute("SELECT arquivo FROM cmp_notas WHERE compra_id=?", (i,)).fetchall():
                 try: os.remove(os.path.join(ANEXOS, n[0]))
@@ -152,6 +219,7 @@ def handle(h, c, m, sub, u, papel):
     if sub.startswith("/api/notas/") and m == "POST":
         cid = int(sub.split("/")[-1])
         if not c.execute("SELECT 1 FROM cmp_compras WHERE id=?", (cid,)).fetchone(): return h.send({"erro": "Compra não encontrada"}, 404)
+        if c.execute("SELECT 1 FROM cmp_compras WHERE id=? AND arquivo<>''", (cid,)).fetchone(): return h.send({"erro": "Compra arquivada: somente leitura"}, 400)
         nome = os.path.basename(unquote(parse_qs(urlparse(h.path).query).get("nome", ["nota"])[0]))[-150:]
         ext = os.path.splitext(nome)[1].lower()
         if ext not in EXT_OK: return h.send({"erro": "Formato não permitido (use PDF, XML, PNG ou JPG)"}, 400)
@@ -166,12 +234,13 @@ def handle(h, c, m, sub, u, papel):
         if not r: return h.send({"erro": "Arquivo não encontrado"}, 404)
         if m == "DELETE":
             if not adm: return h.send({"erro": "Somente o administrador remove arquivos"}, 403)
+            if r["arquivo"].startswith("arquivo/"): return h.send({"erro": "Compra arquivada: somente leitura"}, 400)
             try: os.remove(os.path.join(ANEXOS, r["arquivo"]))
             except OSError: pass
             c.execute("DELETE FROM cmp_notas WHERE id=?", (r["id"],)); c.commit()
             h.log(u, "compras", f"removeu a nota «{r['nome']}» da compra #{r['compra_id']}"); return h.send({"ok": 1})
         ct, cab = seguranca.cabecalhos_download(os.path.splitext(r["arquivo"])[1], r["nome"], quote)
-        with open(os.path.join(ANEXOS, os.path.basename(r["arquivo"])), "rb") as fh:
+        with open(os.path.join(ANEXOS, r["arquivo"]), "rb") as fh:  # notas arquivadas ficam em arquivo/<semestre>/
             return h.send(fh.read(), ctype=ct, extra=cab)
     if sub in ("/api/setores", "/api/formas") or sub.startswith(("/api/setores/", "/api/formas/")):
         if not adm: return h.send({"erro": "Somente administrador"}, 403)
@@ -193,19 +262,27 @@ def handle(h, c, m, sub, u, papel):
             h.log(u, "compras", f"excluiu {'o setor' if tb == 'cmp_setores' else 'a forma de pagamento'} «{nome}»"); return h.send({"ok": 1})
     if sub.startswith("/api/devolver/") and m == "POST":
         cid = int(sub.split("/")[-1])
-        r = c.execute("SELECT valor,valor2,forma,forma2 FROM cmp_compras WHERE id=?", (cid,)).fetchone()
+        r = c.execute("SELECT valor,valor2,forma,forma2,arquivo FROM cmp_compras WHERE id=?", (cid,)).fetchone()
         if not r: return h.send({"erro": "Compra não encontrada"}, 404)
+        if r["arquivo"]: return h.send({"erro": "Compra arquivada: somente leitura"}, 400)
         bv = bolval({x[0]: x[1] for x in c.execute("SELECT nome,tipo FROM cmp_formas")}, r["forma"], r["forma2"], r["valor"], r["valor2"])
         if not bv: return h.send({"erro": "A devolução rápida vale para compras pagas com boleto"}, 400)
         desf = bool(h.body().get("desfazer"))
         c.execute("UPDATE cmp_compras SET devolucao=? WHERE id=?", (0 if desf else bv, cid))
         c.commit(); h.log(u, "compras", f"{'desfez a devolução' if desf else 'devolveu o valor do boleto'} da compra #{cid}", _f(bv)); return h.send({"ok": 1})
+    if sub == "/api/arquivar" and m == "POST":
+        if not adm: return h.send({"erro": "Somente o administrador arquiva"}, 403)
+        k = str(h.body().get("semestre") or "")
+        if not (len(k) == 7 and k[:4].isdigit() and k[4:6] == "-S" and k[6] in ("1", "2")): raise ValueError("Semestre inválido")
+        n = arquivar_semestre(c, int(k[:4]), int(k[6]))
+        h.log(u, "compras", f"arquivou o {rot(k)}", f"{n} compra(s) e respectivas notas")
+        return h.send({"ok": 1, "n": n})
     if sub == "/api/export.csv":
         o = io.StringIO(); w = csv.writer(o, delimiter=";")
-        w.writerow(["Data", "Produto", "Qtd", "Valor", "Forma", "Forma 2", "Valor 2ª forma", "Status boleto", "Setor", "NF", "Devolução", "Obs", "Lançado por"])
+        w.writerow(["Data", "Produto", "Qtd", "Valor", "Forma", "Forma 2", "Valor 2ª forma", "Status boleto", "Setor", "NF", "Devolução", "Obs", "Lançado por", "Arquivo"])
         for r in c.execute("SELECT * FROM cmp_compras ORDER BY data"):
             w.writerow([r["data"], r["produto"], r["qtd"], str(r["valor"]).replace(".", ","), r["forma"], r["forma2"], str(r["valor2"]).replace(".", ","), r["status"], r["setor"], r["nf"],
-                        str(r["devolucao"]).replace(".", ","), r["obs"], r["criado_por"]])
+                        str(r["devolucao"]).replace(".", ","), r["obs"], r["criado_por"], r["arquivo"]])
         return h.send(("﻿" + o.getvalue()).encode(), ctype="text/csv", extra={"Content-Disposition": "attachment; filename=compras.csv"})
     return h.send({"erro": "Não encontrado"}, 404)
 
@@ -216,7 +293,7 @@ PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta nam
         'main{padding:20px 2vw 90px}.tw{overflow:visible}table.fx{table-layout:fixed;width:100%}table.fx td,table.fx th{word-break:break-word;overflow-wrap:anywhere;padding:8px 6px;font-size:13px;vertical-align:top}'
         'table.fx th{position:sticky;top:0;z-index:2}.ac{display:flex;flex-wrap:wrap;gap:4px}.ac .btn{padding:4px 9px;font-size:12px;text-align:center;flex:1 1 auto}.hero{padding:26px 40px}'
         '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(),E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),$=s=>document.querySelector(s),R=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
-let SEL=new Set(),VIS=[],FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,SPL=false,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
+let ARQ='',ARQS=[],PEND=[],SEL=new Set(),VIS=[],FORMAS=[],SETORES=[],NOTAS={},ME,DATA=[],SALDO=0,VIEW='compras',EDIT=null,SPL=false,ORD={k:'data',d:-1},F={q:'',de:'',ate:'',setor:'',forma:''};
 async function api(p,m='GET',b){const r=await fetch('/compras/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){location='/';throw new Error('Sessão expirada')}
  const j=r.headers.get('content-type').includes('json')?await r.json():null;if(!r.ok)throw new Error(j?.erro||'Erro');return j}
@@ -226,11 +303,14 @@ function shell(){const adm=ME.role=='admin';$('#app').innerHTML=`<div class="top
 ${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'},{id:'compras',t:'Compras',ic:'compras'}].concat(adm?[{id:'cfg',t:'Cadastros',ic:'cad'}]:[]).concat([{s:'Ferramentas'},{href:'/compras/api/export.csv',t:'Exportar CSV',ic:'csv'}]).concat(adm?[{href:'/#historico-compras',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go(VIEW)}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
 function go(v){VIEW=v;if(v!='compras'){const b=$('#selbar');if(b)b.style.display='none'}menuFechar();marcaMenu(v);v=='compras'?load():cfg()}
-async function load(){const j=await api('compras');DATA=j.compras;SALDO=j.saldo;NOTAS=j.notas;SETORES=j.setores;FORMAS=j.formas;drawCompras()}
+async function load(){const j=await api('compras'+(ARQ?'?arquivo='+encodeURIComponent(ARQ):''));DATA=j.compras;SALDO=j.saldo;NOTAS=j.notas;SETORES=j.setores;FORMAS=j.formas;ARQS=j.arquivos;PEND=j.pendentes;drawCompras()}
+const rotArq=k=>k[6]+'º semestre de '+k.slice(0,4);
+function setArq(v){ARQ=v;SEL.clear();F={q:'',de:'',ate:'',setor:'',forma:''};load()}
+async function arquivarSem(k){if(!confirm('Arquivar o '+rotArq(k)+'? As compras e notas desse período saem da lista ativa e ficam em "Arquivo", somente leitura. O saldo Mercado Pago não muda.'))return;try{const j=await api('arquivar','POST',{semestre:k});alert(j.n+' compra(s) arquivada(s).');load()}catch(e){alert(e.message)}}
 function drawCompras(){
 $('#m').innerHTML=`<div class="hero"><div><h1>Compras</h1><p>Lançamentos do Mercado Livre</p></div>
 <div class="k">Total lançado<br><b id="k-tot"></b><br><small id="k-sub" class="muted"></small></div><div class="k">Boletos em análise<br><b id="k-pend"></b></div><div class="k">Saldo Mercado Pago<br><b style="color:${SALDO<0?'var(--er)':'var(--gd)'}">${R(SALDO)}</b></div></div>
-<div class="card"><div class="fhead"><input class="busca" id="q" placeholder="Buscar produto, observação ou NF..." value="${E(F.q)}" oninput="F.q=this.value;tabela()"><button class="btn" onclick="abrirForm()">+ Nova compra</button>
+<div class="card"><div class="fhead"><input class="busca" id="q" placeholder="Buscar produto, observação ou NF..." value="${E(F.q)}" oninput="F.q=this.value;tabela()">${ARQ?'':'<button class="btn" onclick="abrirForm()">+ Nova compra</button>'}<select style="width:auto" onchange="setArq(this.value)"><option value="">Compras ativas</option>${ARQS.map(a=>`<option value="${a}" ${a==ARQ?'selected':''}>Arquivo: ${rotArq(a)}</option>`).join('')}</select>${ME.role=='admin'?PEND.map(k=>`<button class="btn o" onclick="arquivarSem('${k}')">Arquivar ${rotArq(k)}</button>`).join(''):''}
 <div class="fwrap"><button class="btn o" onclick="filtrosAbrir(this)">Filtros<span class="badge" id="fcnt"></span></button><div class="fpanel hide">
 <div class="gr"><div><label>De</label><input type="date" id="fde" value="${F.de}" onchange="F.de=this.value;tabela()"></div><div><label>Até</label><input type="date" id="fate" value="${F.ate}" onchange="F.ate=this.value;tabela()"></div>
 <div><label>Setor</label><select id="fs" onchange="F.setor=this.value;tabela()"><option value="">Todos os setores</option>${[...new Set([...SETORES,...DATA.map(r=>r.setor)].filter(Boolean))].map(s=>`<option ${s==F.setor?'selected':''}>${E(s)}</option>`).join('')}</select></div>
@@ -252,11 +332,11 @@ function tabela(){const q=N(F.q.trim());
 let rows=DATA.filter(r=>N(r.produto+' '+r.obs+' '+r.nf).includes(q)&&(!F.setor||r.setor==F.setor)&&(!F.forma||r.forma==F.forma||r.forma2==F.forma)&&(!F.de||r.data>=F.de)&&(!F.ate||r.data<=F.ate));
 const k=ORD.k,num=k=='qtd'||k=='valor';rows.sort((a,b)=>{const x=num?a[k]:N(a[k]),y=num?b[k]:N(b[k]);return (x<y?-1:x>y?1:b.id-a.id)*ORD.d});
 const tot=rows.reduce((s,r)=>s+r.valor-(r.devolucao||0),0),pend=rows.filter(r=>r.status=='Em análise').reduce((s,r)=>s+bolVal(r),0),nf=['de','ate','setor','forma'].filter(x=>F[x]).length;
-$('#k-tot').textContent=R(tot);$('#k-pend').textContent=R(pend);$('#k-sub').textContent=(nf||F.q)?'(somente o que está filtrado)':'';$('#fcnt').textContent=nf||'';
+$('#k-tot').textContent=R(tot);$('#k-pend').textContent=R(pend);$('#k-sub').textContent=ARQ?'(arquivo: '+rotArq(ARQ)+')':(nf||F.q)?'(somente o que está filtrado)':'';$('#fcnt').textContent=nf||'';
 const th=(k,t,w)=>`<th class="ord" style="width:${w}%" onclick="ordenar('${k}')">${t}${seta(k)}</th>`;
 $('#tb').innerHTML='<table class="fx">'+'<tr><th style="width:3%"><input type="checkbox" id="ck-all" style="width:auto" onchange="selTodos(this.checked)"></th>'+th('data','Data',7)+th('produto','Produto',15)+th('qtd','Qtd',4)+th('valor','Valor',8)+th('forma','Pagamento',14)+th('setor','Setor',8)+'<th style="width:13%">Nota fiscal</th><th style="width:10%">Devolução</th><th style="width:18%"></th></tr>'+rows.map(r=>`<tr><td><input type="checkbox" class="ck-r" style="width:auto" ${SEL.has(r.id)?'checked':''} onchange="selUm(${r.id},this.checked)"></td><td>${E(r.data.split('-').reverse().join('/'))}</td><td>${E(r.produto)}<br><small>${E(r.obs)}</small></td><td>${r.qtd}</td><td>${R(r.valor)}</td>
 <td>${pagTxt(r)}${r.status?` <span class="tag ${r.status=='Concluído'?'ok':'an'}">${E(r.status)}</span>`:''}</td><td>${E(r.setor)}</td><td>${r.nf?'NF '+E(r.nf)+'<br>':''}${(NOTAS[r.id]||[]).map(n=>`<a href="/compras/api/nota/${n.id}" target="_blank">${E(n.nome)}</a>`).join('<br>')}</td><td>${devCell(r)}</td>
-<td><div class="ac">${btnDev(r)}<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>');VIS=rows.map(r=>r.id);selBarra()}
+<td><div class="ac">${ARQ?'<span class="tag an">Arquivada</span>':btnDev(r)+`<button class="btn s o" onclick="abrirForm(${r.id})">Editar</button><button class="btn s o" onclick="abrirForm(${r.id},1)">Duplicar</button>${ME.role=='admin'?`<button class="btn s o" onclick="del(${r.id})">Excluir</button>`:''}`}</div></td></tr>`).join('')+'</table>'+(rows.length?'':'<p>Nenhuma compra encontrada.</p>');VIS=rows.map(r=>r.id);selBarra()}
 function abrirForm(id,dup){let r=DATA.find(x=>x.id==id);const hoje=isoData(new Date());
  if(r&&dup){r={...r,data:hoje,status:'Em análise',devolucao:0,nf:''};EDIT=null}else if(r){EDIT=id}else{r={data:hoje,forma:'Boleto',status:'Em análise',qtd:1};EDIT=null}
 $('#fm').innerHTML=`<div class="card"><h3>${EDIT?'Editar':dup?'Duplicar':'Nova'} compra</h3><div class="gr"><div><label>Data</label><input type="date" id="f-data" value="${E(r.data)}"></div><div style="grid-column:span 2"><label>Produto</label><input id="f-produto" value="${E(r.produto)}"></div>
