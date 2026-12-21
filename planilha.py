@@ -3,7 +3,7 @@ import json, os, re, shutil, sqlite3, tempfile, threading, time, unicodedata, zi
 import xml.etree.ElementTree as ET
 from datetime import date, timedelta
 
-CAMINHO = os.environ.get("NEXLOG_PLANILHA") or r"\\192.168.0.10\doc\CONTROLE_ALMOXERIFADO ATUAL.xlsx"
+CAMINHO = os.environ.get("NEXLOG_PLANILHA") or r"\\192.168.0.10\doc\Administrativo\CONTROLE_ALMOXERIFADO ATUAL.xlsx"
 INTERVALO = 300
 TRAVA = threading.Lock()
 BACKUP = None
@@ -95,14 +95,14 @@ def indice(pares):
 
 def processar(c, abas):
     """Aplica na transação aberta (quem chama decide se grava ou desfaz)."""
-    import wms
+    import wms, apelidos
     itens = indice((i["nome"], i) for i in wms.itens(c))
     setores = indice((r[0], r[0]) for r in c.execute("SELECT nome FROM wms_setores"))
     pend, avisos, retidos, linhas = [], [], set(), {}
     hoje = date.today().isoformat()
 
     def achar(nome):
-        l = itens.get(norm(nome), [])
+        l = itens.get(norm(nome), []) or apelidos.buscar(c, nome)
         if len(l) != 1: raise ValueError(("produto não encontrado: " if not l else "produto duplicado no NexLog: ") + nome)
         return l[0]
 

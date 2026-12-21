@@ -4,7 +4,7 @@ import copy, csv, io, json, os, math, re, secrets, sqlite3, struct, zlib
 from datetime import date, timedelta
 from urllib.parse import urlparse, parse_qs, unquote, quote
 from tema import CSS, JS_COMUM, HEAD_TEMA
-import seguranca
+import seguranca, planilha, apelidos
 
 ANEXOS = ""  # definido pelo hub (pasta das notas fiscais)
 SETORES_INICIAIS = ["Expedição", "Manutenção", "Produção", "Administrativo"]
@@ -27,6 +27,9 @@ def init(c):
     if not c.execute("SELECT 1 FROM wms_setores").fetchone():
         c.executemany("INSERT INTO wms_setores(nome) VALUES(?)", [(s,) for s in SETORES_INICIAIS])
     os.makedirs(ANEXOS, exist_ok=True)
+    planilha.init(c)
+    apelidos.init(c)
+    apelidos.semear(c)
     c.commit()
 
 
@@ -546,6 +549,7 @@ def handle(h, c, m, sub, u, papel):
     adm = papel == "admin"
     q = {k: v[0] for k, v in parse_qs(urlparse(h.path).query).items()}
     if m == "GET" and sub == "/": return h.send(PAGE.encode(), ctype="text/html")
+    if sub.startswith("/api/planilha"): return planilha.handle(h, c, m, sub, u, adm)
     if m == "GET" and sub == "/api/itens":
         return h.send({"itens": itens(c), "setores": [r[0] for r in c.execute("SELECT nome FROM wms_setores ORDER BY nome")],
                        "fornecedores": [r[0] for r in c.execute("SELECT DISTINCT fornecedor FROM wms_mov WHERE fornecedor<>'' ORDER BY fornecedor")],
@@ -718,7 +722,7 @@ def handle(h, c, m, sub, u, papel):
 
 # ---------- interface ----------
 PAGE = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>NexLog Estoque</title>' + HEAD_TEMA + '<style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + r"""const $=s=>document.querySelector(s),API='/estoque/api/';
+        '<title>NexLog Estoque</title>' + HEAD_TEMA + '<style>' + CSS + '</style></head><body><div id="app"></div><script>' + JS_COMUM + planilha.JS + r"""const $=s=>document.querySelector(s),API='/estoque/api/';
 const E=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const N=s=>String(s??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase();
 const R=v=>(+v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),Q=v=>(+v||0).toLocaleString('pt-BR',{maximumFractionDigits:3}),D=s=>s?s.split('-').reverse().join('/'):'';
@@ -735,13 +739,13 @@ const setCnt=n=>{const b=$('#fcnt');if(b)b.textContent=n||''};
 const NAV=[['painel','Painel','painel'],['consumo','Consumo','painel'],['estoque','Estoque','estoque'],['mov','Movimentar','mov'],['hist','Histórico','hist'],['inv','Inventário','inv'],['repo','Reposição','repo'],['etq','Etiquetas','etq'],['cad','Cadastros','cad']];
 async function boot(){const r=await fetch('/api/me');if(!r.ok){location='/';return}ME=await r.json();ADM=(ME.apps.find(a=>a.id=='estoque')||{}).papel=='admin';
  $('#app').innerHTML=`<div class="top"><span>NexLog — Controle de estoque</span>${TEMA_BTN}</div><div class="nav"><button class="hb" onclick="menuAbrir()" aria-label="Abrir menu"><i></i><i></i><i></i></button><a href="/" class="logoa" title="Voltar ao Hub" aria-label="Voltar ao Hub"><img src="/logo.png" class="logo" alt="" onerror="this.style.display='none'"></a><span class="sp"></span><span>${E(ME.nome)}</span><button class="btn" onclick="sair()">Sair</button></div>
-${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{id:'backup',t:'Backup',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
+${drawer([{s:'Navegação'},{href:'/',t:'Hub',ic:'hub'}].concat(NAV.map(([k,t,ic])=>({id:k,t,ic}))).concat(ADM?[{s:'Administração'},{id:'modelos',t:'Modelos de PDF/CSV',ic:'modelos'},{id:'planilha',t:'Planilha',ic:'csv'},{id:'backup',t:'Backup',ic:'modelos'},{href:'/#historico-estoque',t:'Histórico de edições',ic:'hist'}]:[]),ME.nome)}<main id="m"></main>`;go('painel');avisoBackup()}
 async function sair(){await fetch('/api/logout',{method:'POST'});location='/'}
 async function carregar(){const j=await api('itens');ITENS=j.itens;SETORES=j.setores;FORN=j.fornecedores;LOCAIS=j.locais;UNIDS=[...new Set([...UNID,...ITENS.map(i=>i.unidade)])];GRUPOS=[...new Set(ITENS.map(i=>i.grupo).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"pt"))}
 function selNovo(id,lista,val,ph){const l=[...new Set([...lista,...(val&&!lista.includes(val)?[val]:[])])];return `<select id="${id}" onchange="novoSel('${id}')"><option value="">${ph}</option>${l.map(x=>`<option ${x==val?'selected':''}>${E(x)}</option>`).join('')}<option value="__novo">+ Novo...</option></select><input id="${id}-n" class="hide" placeholder="Digite o novo valor" style="margin-top:6px">`}
 function novoSel(id){const n=$('#'+id).value=='__novo';$('#'+id+'-n').classList.toggle('hide',!n);if(n)$('#'+id+'-n').focus()}
 const vSel=id=>$('#'+id).value=='__novo'?$('#'+id+'-n').value.trim():$('#'+id).value;
-function go(v){$('#m').onkeydown=null;menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,consumo,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos,backup})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
+function go(v){$('#m').onkeydown=null;menuFechar();filtrosFechar();marcaMenu(v);if(v!='etq')document.body.classList.remove('etq-rolo','etq-folha');({painel,consumo,estoque,mov,hist,inv:inventario,repo,etq,cad,modelos,backup,planilha})[v]().catch(e=>$('#m').innerHTML=`<p class="err">${E(e.message)}</p>`)}
 const bars=(a,lab,fmt,key,cls='')=>{const mx=Math.max(...a.map(x=>x[key]||0),1);return a.length?a.map(x=>`<div class="br"><span title="${E(x[lab])}">${E(x[lab]||'—')}</span><div class="bb ${cls}"><i style="width:${(x[key]||0)/mx*100}%"></i></div><b>${fmt(x)}</b></div>`).join(''):'<p class="muted">Sem dados no período.</p>'};
 const rapidos=(fn)=>`<div class="rap"><button class="btn s o" onclick="${fn}(0)">Este mês</button><button class="btn s o" onclick="${fn}(-1)">Mês passado</button><button class="btn s o" onclick="${fn}(30)">Últimos 30 dias</button><button class="btn s o" onclick="${fn}(null)">Todo o período</button></div>`;
 const rangeRap=off=>{if(off===null)return ['',''];if(off===30){const h=new Date(),a=new Date(h.getFullYear(),h.getMonth(),h.getDate()-30);return [isoData(a),isoData(h)]}return periodoMes(off)};

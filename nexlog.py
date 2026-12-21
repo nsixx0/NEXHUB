@@ -5,7 +5,7 @@ import shutil, threading, sqlite3, json, hashlib, hmac, secrets, os, time, socke
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
-import wms, compras, seguranca
+import wms, compras, seguranca, planilha
 from tema import CSS, LOGO, JS_COMUM, HEAD_TEMA
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,7 +92,7 @@ def restaurar():
 
 ESTADO_BACKUP = {"erro": None, "ok_em": None}
 MODULOS = {"compras": ("cmp_setores", "cmp_formas", "cmp_compras", "cmp_notas"),
-           "estoque": ("wms_setores", "wms_itens", "wms_mov", "wms_notas", "wms_config")}
+           "estoque": ("wms_setores", "wms_itens", "wms_mov", "wms_notas", "wms_config", "wms_sync", "wms_apelidos")}
 NOMES_MOD = {"compras": "Compras", "estoque": "Estoque", "tudo": "Compras e Estoque"}
 RESTAURANDO = threading.Lock()
 RX_DIARIA = re.compile(r"nexlog_\d{4}-\d{2}-\d{2}\.db")
@@ -523,6 +523,7 @@ if __name__ == "__main__":
     modo_oculto(); instancia_unica()
     with open(os.path.join(HERE, "nexlog.pid"), "w") as fh: fh.write(str(os.getpid()))
     restaurar(); init(); fazer_backup()
+    planilha.iniciar(db, fazer_backup, audit, BACKUP)
     nome, ip = socket.gethostname(), ip_local()
     ctx = contexto_tls(); esq = "https" if ctx else "http"; padrao, alt = (443, 8443) if ctx else (80, 8080)
     portas = (int(os.environ["NEXLOG_PORTA"]),) if os.environ.get("NEXLOG_PORTA") else (padrao, alt)
