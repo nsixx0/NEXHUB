@@ -765,6 +765,16 @@ let CF={setor:'',ano:0,mes:0,fe:'',sel:0},CD=null;
 const MESES=['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'],MESES_L=['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
 function cSet(k,v){CF[k]=(k=='setor'||k=='fe')?v:+v;if(k!='fe')CF.sel=0;if(k=='ano')CF.fe='';consumo()}
 function cSel(id){CF.sel=CF.sel==id?0:id;cDraw()}
+async function cPop(id){const a=CF.ano,m=CF.mes,p=n=>String(n).padStart(2,'0'),x=CD.itens.find(i=>i.id==id);if(!x)return;
+try{const j=await api(`mov?tipo=saida&item=${id}&setor=${encodeURIComponent(CF.setor)}&de=${a}-${m?p(m):'01'}-01&ate=${a}-${m?p(m):'12'}-31`),r=j.mov.filter(s=>!s.inv),u=E(x.unidade),dia={},mes={};
+r.forEach(s=>{const k=s.data.slice(5,7);dia[s.data]=(dia[s.data]||0)+s.qtd;mes[k]=(mes[k]||0)+s.qtd});
+const dias=Object.keys(dia).sort((a,b)=>dia[b]-dia[a]),tot=r.reduce((t,s)=>t+s.qtd,0),sem=d=>new Date(d+'T12:00').toLocaleDateString('pt-BR',{weekday:'short'});
+let ant='';const linhas=r.map(s=>{const k=s.data.slice(5,7);let h='';if(!m&&k!=ant){ant=k;h=`<tr><td colspan="6"><b>${MESES_L[k-1]}: ${Q(mes[k])} ${u}</b></td></tr>`}
+ return h+`<tr><td>${D(s.data)}<br><small>${sem(s.data)}</small></td><td class="num"><b>${Q(s.qtd)}</b> ${u}</td><td>${E(s.setor)}</td><td>${E(s.responsavel)||'—'}${s.transportadora?'<br><small>Transp.: '+E(s.transportadora)+'</small>':''}</td><td>${E(s.nf)||'—'}${s.notas.map(n=>`<br><a href="${API}anexo/${n.id}" target="_blank">${E(n.nome)}</a>`).join('')}</td><td>${E(s.motivo)}<br><small class="muted">por ${E(s.usuario)}</small></td></tr>`}).join('');
+popup(`<h2>${E(x.nome)}</h2><small class="muted">${E(x.codigo)} · ${E(CF.setor||'Todos os setores')} · ${m?MESES_L[m-1]+' de ':'Ano de '}${a}</small>
+<div class="kv">${kv('Quantidade total',Q(tot)+' '+u)+kv('Saídas',r.length)+kv('Dias com consumo',dias.length)+kv('Média por dia com consumo',dias.length?Q(tot/dias.length)+' '+u:'—')+kv('Dia de maior uso',dias.length?D(dias[0])+' ('+Q(dia[dias[0]])+' '+u+')':'—')}</div>
+<div class="tw"><table><tr><th>Data</th><th class="num">Qtd</th><th>Setor</th><th>Responsável</th><th>Requisição</th><th>Observação</th></tr>${linhas}</table></div>
+<p><button class="btn s o" onclick="fecharPopup();CF.sel=${id};cDraw();scrollTo(0,0)">Ver gráfico mensal</button></p>`)}catch(e){alert(e.message)}}
 async function consumo(){await carregar();const h=new Date();if(!CF.ano){CF.ano=h.getFullYear();CF.mes=h.getMonth()+1}
  CD=await api(`resumo-setor?setor=${encodeURIComponent(CF.setor)}&ano=${CF.ano}&mes=${CF.mes}${CF.fe?'&fechados='+CF.fe:''}`);cDraw()}
 function colunas(v,un,dest){const mx=Math.max(...v,1);return `<div style="display:flex;align-items:flex-end;gap:6px;height:190px">${v.map((x,i)=>`<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:0"><small>${x?Q(x):''}</small><div title="${MESES_L[i]}: ${Q(x)} ${E(un)}" style="width:100%;background:var(--gd);border-radius:4px 4px 0 0;height:${x/mx*78}%;min-height:${x?2:0}px;opacity:${dest&&dest!=i+1?0.4:1}"></div><small>${MESES[i]}</small></div>`).join('')}</div>`}
@@ -775,13 +785,13 @@ function cDraw(){const j=CD,u=j.itens.find(x=>x.id==CF.sel),anos=[...new Set([..
  oMes='<option value="0">Ano inteiro</option>'+MESES_L.map((m,i)=>`<option value="${i+1}" ${i+1==CF.mes?'selected':''}>${m}</option>`).join('');
  const v=u?u.meses:j.por_mes,un=u?u.unidade:'saída(s)',titulo=u?'Consumo mensal de '+u.nome:'Saídas por mês (nº de lançamentos)';
  const nome=x=>x.id==CF.sel?'<b>'+E(x.nome)+'</b>':E(x.nome),cel=x=>`<td>${nome(x)}<br><small>${E(x.codigo)}</small></td>`;
- const rows=j.itens.map(x=>CF.mes?`<tr class="clk" onclick="cSel(${x.id})">${cel(x)}<td class="num"><b>${Q(x.qtd_periodo)}</b> ${E(x.unidade)}</td><td class="num">${x.n_periodo}</td></tr>`
-  :`<tr class="clk" onclick="cSel(${x.id})">${cel(x)}${x.meses.map(q=>`<td class="num">${q?Q(q):'—'}</td>`).join('')}<td class="num"><b>${Q(x.total)}</b> ${E(x.unidade)}</td><td class="num">${Q(x.media)}</td></tr>`).join('');
+ const rows=j.itens.map(x=>CF.mes?`<tr class="clk" onclick="cPop(${x.id})">${cel(x)}<td class="num"><b>${Q(x.qtd_periodo)}</b> ${E(x.unidade)}</td><td class="num">${x.n_periodo}</td></tr>`
+  :`<tr class="clk" onclick="cPop(${x.id})">${cel(x)}${x.meses.map(q=>`<td class="num">${q?Q(q):'—'}</td>`).join('')}<td class="num"><b>${Q(x.total)}</b> ${E(x.unidade)}</td><td class="num">${Q(x.media)}</td></tr>`).join('');
  const tabela=j.itens.length?(CF.mes?`<table><tr><th>Item</th><th class="num">Quantidade usada no mês</th><th class="num">Saídas</th></tr>${rows}</table>`
   :`<table><tr><th>Item</th>${MESES.map(m=>`<th class="num">${m}</th>`).join('')}<th class="num">Total</th><th class="num">Média/mês (${j.fechados} fechados)</th></tr>${rows}</table>`):'<p>Nenhuma saída no período.</p>';
  $('#m').innerHTML=hero('Consumo por setor','Quais itens e quantas unidades cada setor usou, por mês e por ano',kp('Setor',E(alvo))+kp('Itens usados',j.itens.length)+kp('Saídas no período',tot))+
  `<div class="card"><div class="gr">${sel('setor','Setor',oSet)}${sel('ano','Ano',oAno)}${sel('mes','Mês',oMes)}${CF.mes?'':`<div><label>Meses fechados na média</label><input type="number" min="1" max="12" value="${j.fechados}" onchange="cSet('fe',this.value)"></div>`}</div></div>
- <div class="card"><h3>${E(titulo)} — ${E(alvo)}</h3>${v.some(x=>x)?colunas(v,un,CF.mes):'<p class="muted">Sem saídas no período.</p>'}${u?'<p><button class="btn s o" onclick="cSel(0)">Voltar ao total</button></p>':'<small class="muted">Clique em um item da tabela para ver o consumo mensal dele.</small>'}</div>
+ <div class="card"><h3>${E(titulo)} — ${E(alvo)}</h3>${v.some(x=>x)?colunas(v,un,CF.mes):'<p class="muted">Sem saídas no período.</p>'}${u?'<p><button class="btn s o" onclick="cSel(0)">Voltar ao total</button></p>':'<small class="muted">Clique em um item da tabela para ver os detalhes.</small>'}</div>
  <div class="gr2"><div class="card"><h3>Itens mais usados — ${per}</h3>${bars(j.itens.slice(0,10).map(x=>({nome:x.nome,q:x.qtd_periodo,un:x.unidade})),'nome',x=>Q(x.q)+' '+E(x.un),'q')}</div>${CF.setor?'':`<div class="card"><h3>Saídas por setor — ${per}</h3>${bars(j.por_setor,'setor',x=>x.n+' saída(s) · '+x.itens+' item(ns)','n')}</div>`}</div>
  <div class="card tw"><h3>${CF.mes?'O que foi usado em '+per:'Consumo mês a mês — '+per}</h3>${tabela}</div>`}
 function trChg(){const w=$('#f-tr-w'),s=$('#f-setor');if(w&&s)w.classList.toggle('hide',!(TIPO=='saida'&&N(s.value)=='transporte'))}
